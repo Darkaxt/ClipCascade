@@ -32,7 +32,7 @@ if ($Stage -eq 'Verify') {
     & $python -B "$repo\tools\verify_windows_clipboard.py" --read-only *> "$release\verification\native-acquisition-$stamp.json"
     if ($LASTEXITCODE -ne 0) { throw 'Native read-only clipboard acquisition verification failed' }
 } elseif ($Stage -eq 'Android') {
-    $env:JAVA_HOME = 'D:\Tools\jdk25-microsoft\jdk-25.0.4.1+1'
+    $env:JAVA_HOME = 'D:\Tools\jdk25-microsoft\jdk-25.0.5.1+2'
     $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
     $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
     $env:NINJA_NUM_JOBS = '2'
