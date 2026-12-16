@@ -3,9 +3,18 @@ import {
   buildStompConnectHeaders,
   clearRejectedApiAuth,
   hasApiKey,
+  hasStoredSession,
 } from '../AuthConfig';
 
 describe('AuthConfig', () => {
+  test('only a signed-in client has a stored session', () => {
+    expect(hasStoredSession({ api_key: 'cck_secret', csrf_token: '' })).toBe(true);
+    expect(hasStoredSession({ api_key: '', csrf_token: 'csrf' })).toBe(true);
+    // Fresh install defaults and a signed-out client.
+    expect(hasStoredSession({ api_key: '', csrf_token: '' })).toBe(false);
+    expect(hasStoredSession({})).toBe(false);
+  });
+
   test('detects configured API keys', () => {
     expect(hasApiKey({ api_key: ' cck_secret ' })).toBe(true);
     expect(hasApiKey({ api_key: '' })).toBe(false);

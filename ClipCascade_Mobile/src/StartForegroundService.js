@@ -890,6 +890,43 @@ let syncTaskEntry = null;
           const clipboardListener = new NativeEventEmitter(
             activeClipboardModule,
           );
+          // Subscribe to Shizuku status before starting: the native poller can
+          // report a failure before startListening resolves. Events during
+          // startup are kept and applied once the start result is known.
+          let shizukuStarting = provider.backend === 'shizuku';
+          let shizukuStatusDuringStart = null;
+          const onShizukuStatus = async nextStatus => {
+            logServiceLifecycle('Shizuku status event', {
+              nextStatus,
+            });
+            if (nextStatus === 'connected') {
+              activeClipboardBackend = 'shizuku';
+              pausedShizukuStatus = null;
+              shizukuBootGraceChecksRemaining = 0;
+              await setClipboardCaptureStatus({
+                backend: 'shizuku',
+                shizukuStatus: 'connected',
+              });
+              await clearShizukuRecoveryStatus();
+              await appendShizukuSystemEvent('Shizuku connected');
+            } else {
+              await stopActiveClipboardCapture();
+              await handleShizukuPaused(nextStatus);
+            }
+          };
+          if (provider.backend === 'shizuku') {
+            shizukuStatusOnChange = clipboardListener.addListener(
+              'onShizukuStatusChange',
+              async event => {
+                const nextStatus = event?.status || 'disconnected';
+                if (shizukuStarting) {
+                  shizukuStatusDuringStart = nextStatus;
+                  return;
+                }
+                await onShizukuStatus(nextStatus);
+              },
+            );
+          }
           const startResult = await activeClipboardModule.startListening();
           const nativeStartStatus =
             typeof startResult === 'string'
@@ -922,31 +959,17 @@ let syncTaskEntry = null;
           );
 
           if (provider.backend === 'shizuku') {
+            shizukuStarting = false;
+            if (
+              shizukuStatusDuringStart &&
+              shizukuStatusDuringStart !== 'connected'
+            ) {
+              // The poller stopped before we were listening for it.
+              await onShizukuStatus(shizukuStatusDuringStart);
+              return;
+            }
             await clearShizukuRecoveryStatus();
             await appendShizukuSystemEvent('Shizuku connected');
-            shizukuStatusOnChange = clipboardListener.addListener(
-              'onShizukuStatusChange',
-              async event => {
-                const nextStatus = event?.status || 'disconnected';
-                logServiceLifecycle('Shizuku status event', {
-                  nextStatus,
-                });
-                if (nextStatus === 'connected') {
-                  activeClipboardBackend = 'shizuku';
-                  pausedShizukuStatus = null;
-                  shizukuBootGraceChecksRemaining = 0;
-                  await setClipboardCaptureStatus({
-                    backend: 'shizuku',
-                    shizukuStatus: 'connected',
-                  });
-                  await clearShizukuRecoveryStatus();
-                  await appendShizukuSystemEvent('Shizuku connected');
-                } else {
-                  await stopActiveClipboardCapture();
-                  await handleShizukuPaused(nextStatus);
-                }
-              },
-            );
           }
         };
 

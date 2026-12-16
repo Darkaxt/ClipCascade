@@ -65,6 +65,12 @@ class ScheduleService(context: Context, workerParams: WorkerParameters) : Corout
                 return Result.success()
             }
 
+            // The probe waits ~20 s; a Stop in that window must win.
+            if(!enableForegroundService(bridgeData)) {
+                Log.i(TAG, "Sync was stopped during the watchdog probe; not restarting")
+                removeNotificationIfPresent(applicationContext)
+                return Result.success()
+            }
             Log.w(TAG, "Foreground JS service missed initial health ping; requesting sync service restart ${NativeBridgeModule.serviceHealthDiagnostic()}")
             bridgeData.setValue("foreground_service_stopped_running", "true")
             if (SyncForegroundService.start(applicationContext, EVENT_SERVICE_INACTIVE)) {
@@ -77,6 +83,13 @@ class ScheduleService(context: Context, workerParams: WorkerParameters) : Corout
                 Log.w(TAG, "Foreground JS service still inactive after restart probe")
             } else {
                 Log.w(TAG, "Sync service restart refused before post-restart probe")
+            }
+
+            if(!enableForegroundService(bridgeData)) {
+                Log.i(TAG, "Sync was stopped during the restart probe; clearing the alert")
+                bridgeData.setValue("foreground_service_stopped_running", "false")
+                removeNotificationIfPresent(applicationContext)
+                return Result.success()
             }
 
             // Only the alert needs notification permission; the probe and the

@@ -132,13 +132,19 @@ export const SESSION_STATE = Object.freeze({
   UNKNOWN: 'unknown',
 });
 
-export const classifySessionResponse = ({ ok, status, body }) => {
+// The server redirects an unauthenticated request to its /login page; fetch
+// follows the redirect, so the final URL tells a logged-out session apart
+// from any other unexpected reply (a 204, a proxy or maintenance page).
+const LOGIN_PAGE_URL = /^[^?#]*\/login\/?(?:[?#]|$)/;
+
+export const isLoginPageUrl = url =>
+  typeof url === 'string' && LOGIN_PAGE_URL.test(url);
+
+export const classifySessionResponse = ({ ok, status, body, url }) => {
   if (ok && body === 'OK') {
     return SESSION_STATE.VALID;
   }
-  // 401/403, or a 2xx that is not the validation answer (an expired cookie
-  // session is redirected to the login page).
-  if (status === 401 || status === 403 || ok) {
+  if (status === 401 || status === 403 || isLoginPageUrl(url)) {
     return SESSION_STATE.REJECTED;
   }
   return SESSION_STATE.UNKNOWN;

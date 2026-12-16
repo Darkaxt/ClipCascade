@@ -2,6 +2,12 @@ export const hasApiKey = data => {
   return Boolean(String(data?.api_key || '').trim());
 };
 
+// A previously signed-in client keeps an API key (enrolled) or a CSRF token
+// (cookie login); sign-out and a confirmed rejection clear both. Only such a
+// client may carry on offline when the server cannot be reached.
+export const hasStoredSession = data =>
+  hasApiKey(data) || Boolean(String(data?.csrf_token || '').trim());
+
 export const clearRejectedApiAuth = data => ({
   ...data,
   api_key: '',

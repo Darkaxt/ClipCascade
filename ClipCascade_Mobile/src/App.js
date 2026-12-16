@@ -36,6 +36,7 @@ import {
   buildAuthHeaders,
   clearRejectedApiAuth,
   hasApiKey,
+  hasStoredSession,
 } from './AuthConfig';
 import ConnectedWorkspace from './ConnectedWorkspace';
 import { UI_COLORS as C } from './UiPresentation';
@@ -316,10 +317,9 @@ export default function App() {
         let data_s = await getAsyncStorage();
         setData(data_s);
 
-        // get foreground service status from work manager
-        let foregroundServiceStoppedRunning = await getDataFromAsyncStorage(
-          'foreground_service_stopped_running',
-        );
+        // The watchdog's "stopped running" flag is not acted on here: an
+        // enabled service is probed and recovered below, and a disabled one
+        // must stay stopped (the flag can be stale from around a Stop).
 
         // Check if websocket is running, if so directly navigate to next page
         let wsIsRunning_s = await getDataFromAsyncStorage('wsIsRunning');
@@ -373,9 +373,12 @@ export default function App() {
           setLoadingPageMessage('Verifying Session...');
           const validResult = await validateSession(data_s);
           setEnableLoadingPage(false);
-          // An unreachable server is not a rejected session: keep the stored
-          // credentials and let the user (or the service) carry on.
-          if (validResult[0] || validResult[2] === SESSION_STATE.UNKNOWN) {
+          // An unreachable server is not a rejected session: a signed-in
+          // client keeps its credentials and carries on. A fresh install or a
+          // signed-out client has nothing to keep and goes to login.
+          const keepOfflineSession =
+            validResult[2] === SESSION_STATE.UNKNOWN && hasStoredSession(data_s);
+          if (validResult[0] || keepOfflineSession) {
             if (!validResult[0]) {
               await setDataInAsyncStorage(
                 'wsStatusMessage',
@@ -390,13 +393,6 @@ export default function App() {
               )
             ) {
               await setDataInAsyncStorage('wsIsRunning', 'false');
-            }
-            // start foreground service (work manager notification click handler)
-            if (
-              foregroundServiceStoppedRunning &&
-              foregroundServiceStoppedRunning === 'true'
-            ) {
-              foregroundService();
             }
           } else {
             if (hasApiKey(data_s)) {
@@ -589,6 +585,7 @@ export default function App() {
         ok: response.ok,
         status: response.status,
         body,
+        url: response.url,
       });
       if (state === SESSION_STATE.VALID) {
         return [
@@ -846,45 +843,55 @@ export default function App() {
   };
 
   // Logout
-  const logout = async () => {
+  // Ends the server's cookie session. Best effort: the local sign-out below
+  // never depends on it, so an unreachable server cannot keep the user in.
+  const remoteLogout = async () => {
+    if (hasApiKey(data)) {
+      return '';
+    }
     try {
-      setWsPageMessage('⌛ Please wait...');
+      const formData = new URLSearchParams();
+      formData.append('_csrf', await getDataFromAsyncStorage('csrf_token'));
+      const response = await fetchTimeout(data.server_url + LOGOUT_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: formData.toString(),
+      });
+      return response.status == 204
+        ? ''
+        : '⚠️ Signed out here; server logout failed: ' + response.status;
+    } catch (error) {
+      return error.name === 'AbortError'
+        ? '⚠️ Signed out here; server logout timed out'
+        : '⚠️ Signed out here; server logout failed: ' + error;
+    }
+  };
+
+  const logout = async () => {
+    setWsPageMessage('⌛ Please wait...');
+    let remoteMessage = '';
+    try {
       clearClipboardEvents();
       await setDataInAsyncStorage('password', '');
       if (wsIsRunning === 'true') {
         await setDataInAsyncStorage('wsIsRunning', 'false');
         setWsIsRunning('false');
       }
-
-      const formData = new URLSearchParams();
-      formData.append('_csrf', await getDataFromAsyncStorage('csrf_token'));
-
-      if (hasApiKey(data)) {
-        setWsPageMessage('✅ Logout successful');
-      } else {
-        const response = await fetchTimeout(data.server_url + LOGOUT_URL, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: formData.toString(),
-        });
-
-        if (response.status == 204) {
-          setWsPageMessage('✅ Logout successful: ' + response.status);
-        } else {
-          setWsPageMessage('❌ Logout failed: ' + response.status);
-        }
+      remoteMessage = await remoteLogout();
+    } catch (error) {
+      remoteMessage = '❌ Error: ' + error;
+    } finally {
+      try {
+        await setDataInAsyncStorage('csrf_token', '');
+        await setDataInAsyncStorage('api_key', '');
+        await setDataInAsyncStorage('api_client_id', '');
+        await setDataInAsyncStorage('api_client_name', '');
+        await setDataInAsyncStorage('sync_encryption_key', '');
+      } catch (error) {
+        remoteMessage = '❌ Error clearing saved login: ' + error;
       }
-
-      await setDataInAsyncStorage('csrf_token', '');
-      await setDataInAsyncStorage('api_key', '');
-      await setDataInAsyncStorage('api_client_id', '');
-      await setDataInAsyncStorage('api_client_name', '');
-      await setDataInAsyncStorage('sync_encryption_key', '');
-      setEnableWSPage(false);
-      setEnableLoginPage(true);
-      setLoginStatusMessage('');
       setData(previous => ({
         ...previous,
         api_key: '',
@@ -893,15 +900,16 @@ export default function App() {
         sync_encryption_key: '',
         csrf_token: '',
       }));
-
-      // clear cookies if any
-      NativeBridgeModule.clearCookies();
-    } catch (error) {
-      if (error.name === 'AbortError') {
-        setWsPageMessage('❌ Error: Request timed out');
-      } else {
-        setWsPageMessage('❌ Error: ' + error);
+      try {
+        // clear cookies if any
+        NativeBridgeModule.clearCookies();
+      } catch (error) {
+        // no cookies to clear
       }
+      setWsPageMessage('');
+      setEnableWSPage(false);
+      setEnableLoginPage(true);
+      setLoginStatusMessage(remoteMessage);
     }
   };
 
@@ -936,10 +944,7 @@ export default function App() {
           'foreground_service_stopped_running',
           'false',
         );
-        // A watchdog flag raised around a Stop must not undo it.
-        if (latest.wsIsRunning === 'true') {
-          await restartForegroundService();
-        }
+        await recoverForegroundService();
       }
 
       if (latest.wsIsRunning === 'true' || latest.wsIsRunning === 'false') {
@@ -1027,6 +1032,21 @@ export default function App() {
     }
   };
 
+  // Watchdog recovery: start the service again only if sync is still enabled
+  // at this moment, and never write the intent itself; a flag raised around a
+  // Stop must not undo it.
+  const recoverForegroundService = async () => {
+    try {
+      if ((await getDataFromAsyncStorage('wsIsRunning')) !== 'true') {
+        return;
+      }
+      await onDisplayNotification();
+    } catch (error) {
+      setWsPageMessage('❌ Error: ' + error);
+    }
+  };
+
+  // The user's Restart button: an explicit request to run sync.
   const restartForegroundService = async () => {
     try {
       if ((await getDataFromAsyncStorage('enableWSButton')) === 'true') {

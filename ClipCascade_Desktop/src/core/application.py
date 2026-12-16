@@ -190,6 +190,9 @@ class Application:
                 raw_password = self.config.data[
                     "password"
                 ]  # Store the raw password temporarily for hashing
+                # The typed password never stays in config: each branch below
+                # stores its hash (or nothing) explicitly.
+                self.config.data["password"] = ""
                 if raw_password and self.request_manager.has_api_key():
                     validation_result = self.request_manager.validate_session_result()
                     if validation_result.valid is False:

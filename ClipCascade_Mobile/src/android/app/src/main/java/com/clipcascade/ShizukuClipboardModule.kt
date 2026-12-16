@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Parcel
+import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
 import com.facebook.react.bridge.Arguments
@@ -33,6 +34,8 @@ class ShizukuClipboardModule(
         private const val STARTUP_READ_ATTEMPTS = 3
         private const val STARTUP_RETRY_DELAY_MS = 500L
         private const val MAX_CONSECUTIVE_POLL_FAILURES = 5
+        private const val MIN_READ_BACKOFF_MS = 5_000L
+        private const val MAX_READ_BACKOFF_MS = 300_000L
 
         private const val STATUS_PERMISSION_PENDING = "permission_pending"
         private const val STATUS_NOT_AUTHORIZED = "not_authorized"
@@ -51,6 +54,11 @@ class ShizukuClipboardModule(
     private data class Snapshot(val event: WritableMap, val timestamp: Long)
     @Volatile private var lastStatus: String = STATUS_DISCONNECTED
     @Volatile private var permissionRequestPending: Boolean = false
+    // After a transient read failure the backend reports "disconnected" until
+    // this time, so the JS side retries once per backoff step instead of
+    // every loop tick.
+    @Volatile private var transientReadFailures = 0
+    @Volatile private var readRetryAtMs = 0L
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         emitStatusIfChanged(resolveStatus())
@@ -139,14 +147,16 @@ class ShizukuClipboardModule(
         val initialEvent = try {
             readClipboardEventWithRetry()
         } catch (e: Throwable) {
-            Log.w(TAG, "Shizuku clipboard backend unsupported during startup", e)
+            val failureStatus = readFailureStatus(e)
+            Log.w(TAG, "Shizuku clipboard startup read failed status=$failureStatus", e)
             listening.set(false)
-            emitStatusIfChanged(STATUS_UNSUPPORTED)
-            val result = buildStatusMap(STATUS_UNSUPPORTED)
+            emitStatusIfChanged(failureStatus)
+            val result = buildStatusMap(failureStatus)
             result.putBoolean("started", false)
             promise.resolve(result)
             return
         }
+        noteReadSuccess()
 
         observations.seed(initialEvent?.let { buildEventSignature(it.event) }, initialEvent?.timestamp ?: 0)
         lastStatus = STATUS_CONNECTED
@@ -222,6 +232,7 @@ class ShizukuClipboardModule(
             try {
                 val snapshot = readClipboardEvent()
                 consecutiveFailures = 0
+                noteReadSuccess()
                 if (observations.observe(snapshot?.let { buildEventSignature(it.event) }, snapshot?.timestamp ?: 0)) {
                     sendEventToJS("onClipboardChange", snapshot!!.event)
                 }
@@ -229,7 +240,7 @@ class ShizukuClipboardModule(
                 consecutiveFailures += 1
                 Log.w(TAG, "Shizuku clipboard polling failed consecutive=$consecutiveFailures", e)
                 if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
-                    emitStatusIfChanged(STATUS_UNSUPPORTED)
+                    emitStatusIfChanged(readFailureStatus(e))
                     stopListeningInternal(joinThread = false)
                     return
                 }
@@ -241,6 +252,36 @@ class ShizukuClipboardModule(
                 return
             }
         }
+    }
+
+    // Only a missing clipboard API means this device can never be read through
+    // Shizuku. Anything else (a dead or busy binder, a restarting Shizuku, a
+    // refused call) is transient: report "disconnected" and back off, so
+    // capture resumes once reads work again.
+    private fun isIncompatible(error: Throwable): Boolean {
+        val cause = if (error is InvocationTargetException) error.targetException ?: error else error
+        return cause is NoSuchMethodException ||
+            cause is NoSuchFieldException ||
+            cause is ClassNotFoundException ||
+            cause is UnsupportedOperationException ||
+            cause is LinkageError
+    }
+
+    private fun readFailureStatus(error: Throwable): String {
+        if (isIncompatible(error)) {
+            return STATUS_UNSUPPORTED
+        }
+        transientReadFailures += 1
+        val step = (transientReadFailures - 1).coerceIn(0, 6)
+        val delay = (MIN_READ_BACKOFF_MS shl step).coerceAtMost(MAX_READ_BACKOFF_MS)
+        readRetryAtMs = SystemClock.elapsedRealtime() + delay
+        Log.w(TAG, "Transient Shizuku clipboard read failure; retry in ${delay}ms")
+        return STATUS_DISCONNECTED
+    }
+
+    private fun noteReadSuccess() {
+        transientReadFailures = 0
+        readRetryAtMs = 0L
     }
 
     private fun stopListeningInternal(joinThread: Boolean = true) {
@@ -267,7 +308,7 @@ class ShizukuClipboardModule(
                 if (permissionRequestPending) STATUS_PERMISSION_PENDING else STATUS_NOT_AUTHORIZED
             } else {
                 permissionRequestPending = false
-                STATUS_CONNECTED
+                if (SystemClock.elapsedRealtime() < readRetryAtMs) STATUS_DISCONNECTED else STATUS_CONNECTED
             }
         } catch (e: SecurityException) {
             if (permissionRequestPending) STATUS_PERMISSION_PENDING else STATUS_NOT_AUTHORIZED
@@ -308,7 +349,15 @@ class ShizukuClipboardModule(
             invokeGetPrimaryClipViaBinder(binder)
         } catch (binderError: Throwable) {
             Log.w(TAG, "Direct Shizuku clipboard binder call failed; trying reflective fallback", binderError)
-            invokeGetPrimaryClipReflectively(binder)
+            try {
+                invokeGetPrimaryClipReflectively(binder)
+            } catch (reflectiveError: Throwable) {
+                // Unsupported only when both paths lack the API; a transient
+                // failure of either path is reported as transient.
+                if (isIncompatible(binderError)) throw reflectiveError
+                binderError.addSuppressed(reflectiveError)
+                throw binderError
+            }
         }
     }
 

@@ -242,6 +242,62 @@ describe('StartForegroundService notification contract', () => {
     );
   });
 
+  test('a Shizuku failure reported while capture is starting pauses capture', async () => {
+    getMultipleDataFromAsyncStorage.mockResolvedValue({
+      websocket_url: 'wss://clipcascade.example/clip',
+      cipher_enabled: 'false',
+      maxsize: '1048576',
+      server_mode: 'P2S',
+      stun_url: '',
+      enable_image_sharing: 'true',
+      enable_file_sharing: 'true',
+      enable_shizuku_clipboard_backend: 'true',
+      enable_websocket_status_notification: 'false',
+      max_clipboard_size_local_limit_bytes: '1048576',
+      api_key: 'cck_test',
+    });
+    mockNativeModules.NativeBridgeModule.getFlagsSync.mockImplementation(() =>
+      JSON.stringify({
+        wsIsRunning: mockWsIsRunning ? 'true' : 'false',
+        echo: '',
+        downloadFiles: 'false',
+        filesAvailableToDownload: 'false',
+        enable_image_sharing: 'true',
+        enable_file_sharing: 'true',
+        enable_shizuku_clipboard_backend: 'true',
+        enable_websocket_status_notification: 'false',
+        max_clipboard_size_local_limit_bytes: '1048576',
+      }),
+    );
+    const shizuku = mockNativeModules.ShizukuClipboard;
+    shizuku.getStatus.mockResolvedValue({ status: 'connected' });
+    shizuku.startListening.mockImplementationOnce(async () => {
+      // The native poller fails before startListening resolves.
+      await mockNativeEventListeners.onShizukuStatusChange?.({
+        status: 'disconnected',
+      });
+      return { status: 'connected', started: true };
+    });
+
+    const foregroundRun = runTask({ launchReason: 'USER_START' });
+    for (
+      let attempts = 0;
+      attempts < 50 && storage.shizuku_status !== 'disconnected';
+      attempts += 1
+    ) {
+      await Promise.resolve();
+    }
+    const statusAfterStart = storage.shizuku_status;
+
+    mockWsIsRunning = false;
+    jest.advanceTimersByTime(1000);
+    await Promise.resolve();
+    await foregroundRun;
+    shizuku.getStatus.mockResolvedValue('disabled');
+
+    expect(statusAfterStart).toBe('disconnected');
+  });
+
   test('does not require server self-echo before sending another P2S clipboard item', async () => {
     const foregroundRun = runTask({
       id: 'ClipCascade_Foreground_Service_Notification_Id',

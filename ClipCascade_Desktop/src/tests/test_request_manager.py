@@ -84,7 +84,9 @@ class RequestManagerSessionTests(unittest.TestCase):
 
         with patch(
             "utils.request_manager.request_get",
-            return_value=DummyResponse(status_code=302),
+            return_value=DummyResponse(
+                status_code=302, headers={"Location": "/login"}
+            ),
         ) as mock_get:
             result = RequestManager(config).validate_session()
 
@@ -109,6 +111,21 @@ class RequestManagerSessionTests(unittest.TestCase):
         self.assertEqual(302, result.http_status)
         self.assertEqual("https://clipcascade.example.test/login", result.location)
         self.assertIn("HTTP 302", result.summary())
+
+    def test_validate_session_result_unknown_for_non_login_redirect(self):
+        config = Config()
+        config.data["server_url"] = "https://clipcascade.example.test"
+        config.data["cookie"] = {"JSESSIONID": "abc"}
+
+        for location in ("https://proxy.example.test/maintenance", "/", ""):
+            with patch(
+                "utils.request_manager.request_get",
+                return_value=DummyResponse(
+                    status_code=302, headers={"Location": location}
+                ),
+            ):
+                result = RequestManager(config).validate_session_result()
+            self.assertIsNone(result.valid, location)
 
     def test_auth_headers_prefers_api_key_over_cookie(self):
         config = Config()

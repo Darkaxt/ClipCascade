@@ -3,6 +3,7 @@ import logging
 import requests
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlsplit
 from core.constants import *
 from core.config import Config
 from bs4 import BeautifulSoup
@@ -31,6 +32,12 @@ class SessionValidationResult:
 # Every HTTP call has a deadline; without one a dead link blocks the caller
 # (login, startup, tray actions) indefinitely.
 REQUEST_TIMEOUT_SECONDS = 15
+
+
+def is_login_page_location(location):
+    """True when a redirect points at the server's /login page."""
+    path = urlsplit(location or "").path.rstrip("/")
+    return path == "/login" or path.endswith("/login")
 
 
 class RequestManager:
@@ -254,7 +261,14 @@ class RequestManager:
             )
             if response.status_code == 200:
                 return SessionValidationResult(valid=True, reason="saved login active")
-            if response.status_code in {301, 302, 303, 307, 308, 401, 403}:
+            location = response.headers.get("Location", "")
+            # The server sends an unauthenticated request to its /login page;
+            # any other redirect (a proxy, a moved server) says nothing about
+            # the saved login and must not clear it.
+            if response.status_code in {401, 403} or (
+                response.status_code in {301, 302, 303, 307, 308}
+                and is_login_page_location(location)
+            ):
                 if response.status_code in {401, 403}:
                     reason = "server rejected saved login"
                 else:
@@ -263,7 +277,7 @@ class RequestManager:
                     valid=False,
                     reason=reason,
                     http_status=response.status_code,
-                    location=response.headers.get("Location", ""),
+                    location=location,
                 )
             logging.warning(
                 f"Unable to validate session: HTTP {response.status_code}"
