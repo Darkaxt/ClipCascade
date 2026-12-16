@@ -158,6 +158,17 @@ class ShizukuClipboardModule(
         }
         noteReadSuccess()
 
+        // A binder death during the startup read cleared `listening`. A binder
+        // that has come back since reports "connected", but nothing is polling:
+        // reject this start so the caller starts afresh.
+        if (!listening.get()) {
+            Log.w(TAG, "Shizuku clipboard start invalidated by a binder death during startup")
+            val result = buildStatusMap(STATUS_DISCONNECTED)
+            result.putBoolean("started", false)
+            promise.resolve(result)
+            return
+        }
+
         observations.seed(initialEvent?.let { buildEventSignature(it.event) }, initialEvent?.timestamp ?: 0)
         lastStatus = STATUS_CONNECTED
         pollThread = Thread {

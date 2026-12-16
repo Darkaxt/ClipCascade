@@ -7,6 +7,8 @@ import {
   shouldRestartDisconnectedStomp,
   SESSION_STATE,
   classifySessionResponse,
+  isLoginPageUrl,
+  isLogoutSuccess,
 } from '../ServiceHealth';
 
 describe('service health decisions', () => {
@@ -137,6 +139,8 @@ describe('STOMP connection recovery', () => {
   });
 });
 
+const SERVER = 'https://cc.example.test';
+
 describe('session validation outcome', () => {
   test('only a confirmed rejection may clear credentials', () => {
     expect(classifySessionResponse({ ok: true, status: 200, body: 'OK' })).toBe(SESSION_STATE.VALID);
@@ -144,22 +148,46 @@ describe('session validation outcome', () => {
     expect(classifySessionResponse({ ok: false, status: 403, body: '' })).toBe(SESSION_STATE.REJECTED);
     // An expired cookie session is redirected to the login page.
     expect(
-      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/login' }),
+      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/login', serverUrl: SERVER }),
     ).toBe(SESSION_STATE.REJECTED);
     expect(
-      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/login?expired' }),
+      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/login?expired', serverUrl: SERVER }),
     ).toBe(SESSION_STATE.REJECTED);
     // Any other unexpected reply says nothing about the session.
     expect(
-      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/validate-session' }),
+      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/validate-session', serverUrl: SERVER }),
     ).toBe(SESSION_STATE.UNKNOWN);
     expect(
-      classifySessionResponse({ ok: true, status: 204, body: '', url: 'https://cc.example.test/validate-session' }),
+      classifySessionResponse({ ok: true, status: 204, body: '', url: 'https://cc.example.test/validate-session', serverUrl: SERVER }),
     ).toBe(SESSION_STATE.UNKNOWN);
     expect(
-      classifySessionResponse({ ok: true, status: 200, body: '', url: 'https://cc.example.test/loginhelp' }),
+      classifySessionResponse({ ok: true, status: 200, body: '', url: 'https://cc.example.test/loginhelp', serverUrl: SERVER }),
     ).toBe(SESSION_STATE.UNKNOWN);
     expect(classifySessionResponse({ ok: false, status: 502, body: '' })).toBe(SESSION_STATE.UNKNOWN);
     expect(classifySessionResponse({ ok: false, status: 503, body: '' })).toBe(SESSION_STATE.UNKNOWN);
+  });
+
+  test('only the server own login page means a rejected session', () => {
+    // A proxy's sign-in page on another host, or a maintenance page.
+    expect(
+      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://proxy.example.test/login', serverUrl: SERVER }),
+    ).toBe(SESSION_STATE.UNKNOWN);
+    expect(
+      classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/maintenance', serverUrl: SERVER }),
+    ).toBe(SESSION_STATE.UNKNOWN);
+    expect(isLoginPageUrl('http://cc.example.test/login', SERVER)).toBe(false);
+    expect(isLoginPageUrl('https://cc.example.test:8443/login', SERVER)).toBe(false);
+    expect(isLoginPageUrl('https://CC.example.test:443/login/', SERVER)).toBe(true);
+    // A server under a base path redirects to its own base-relative login.
+    expect(isLoginPageUrl('https://cc.example.test/cc/login?expired', 'https://cc.example.test/cc/')).toBe(true);
+    expect(isLoginPageUrl('https://cc.example.test/login', 'https://cc.example.test/cc')).toBe(false);
+    expect(isLoginPageUrl('https://cc.example.test/login', '')).toBe(false);
+  });
+
+  test('a cookie logout redirected to /login?logout is a success', () => {
+    expect(isLogoutSuccess({ ok: true, status: 200, url: 'https://cc.example.test/login?logout', serverUrl: SERVER })).toBe(true);
+    expect(isLogoutSuccess({ ok: true, status: 204, url: '', serverUrl: SERVER })).toBe(true);
+    expect(isLogoutSuccess({ ok: true, status: 200, url: 'https://cc.example.test/login', serverUrl: SERVER })).toBe(false);
+    expect(isLogoutSuccess({ ok: false, status: 403, url: 'https://cc.example.test/logout', serverUrl: SERVER })).toBe(false);
   });
 });

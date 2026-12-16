@@ -920,7 +920,15 @@ let syncTaskEntry = null;
               async event => {
                 const nextStatus = event?.status || 'disconnected';
                 if (shizukuStarting) {
-                  shizukuStatusDuringStart = nextStatus;
+                  // Keep the first stop seen during startup: a later
+                  // "connected" (binder back) does not restart the poller
+                  // that stop ended.
+                  if (
+                    !shizukuStatusDuringStart ||
+                    shizukuStatusDuringStart === 'connected'
+                  ) {
+                    shizukuStatusDuringStart = nextStatus;
+                  }
                   return;
                 }
                 await onShizukuStatus(nextStatus);

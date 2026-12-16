@@ -117,7 +117,15 @@ class RequestManagerSessionTests(unittest.TestCase):
         config.data["server_url"] = "https://clipcascade.example.test"
         config.data["cookie"] = {"JSESSIONID": "abc"}
 
-        for location in ("https://proxy.example.test/maintenance", "/", ""):
+        for location in (
+            "https://proxy.example.test/maintenance",
+            "https://proxy.example.test/login",
+            "http://clipcascade.example.test/login",
+            "https://clipcascade.example.test:8443/login",
+            "/maintenance",
+            "/",
+            "",
+        ):
             with patch(
                 "utils.request_manager.request_get",
                 return_value=DummyResponse(
@@ -126,6 +134,23 @@ class RequestManagerSessionTests(unittest.TestCase):
             ):
                 result = RequestManager(config).validate_session_result()
             self.assertIsNone(result.valid, location)
+
+    def test_login_page_location_matches_only_this_server(self):
+        from utils.request_manager import is_login_page_location
+
+        server = "https://clipcascade.example.test"
+        self.assertTrue(is_login_page_location("/login", server))
+        self.assertTrue(is_login_page_location("/login?expired", server + "/"))
+        self.assertTrue(
+            is_login_page_location("https://CLIPCASCADE.example.test:443/login/", server)
+        )
+        self.assertFalse(is_login_page_location("https://proxy.example.test/login", server))
+        # A server under a base path redirects to its own base-relative login.
+        self.assertTrue(
+            is_login_page_location("https://clipcascade.example.test/cc/login", server + "/cc")
+        )
+        self.assertFalse(is_login_page_location("/login", server + "/cc"))
+        self.assertFalse(is_login_page_location("/login", ""))
 
     def test_auth_headers_prefers_api_key_over_cookie(self):
         config = Config()

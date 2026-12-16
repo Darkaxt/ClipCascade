@@ -242,7 +242,12 @@ describe('StartForegroundService notification contract', () => {
     );
   });
 
-  test('a Shizuku failure reported while capture is starting pauses capture', async () => {
+  test.each([
+    [['disconnected']],
+    // The binder dies and comes back while the start is in flight: the
+    // later "connected" must not hide the stop that ended the poller.
+    [['disconnected', 'connected']],
+  ])('Shizuku events %j while capture is starting pause capture', async events => {
     getMultipleDataFromAsyncStorage.mockResolvedValue({
       websocket_url: 'wss://clipcascade.example/clip',
       cipher_enabled: 'false',
@@ -273,9 +278,9 @@ describe('StartForegroundService notification contract', () => {
     shizuku.getStatus.mockResolvedValue({ status: 'connected' });
     shizuku.startListening.mockImplementationOnce(async () => {
       // The native poller fails before startListening resolves.
-      await mockNativeEventListeners.onShizukuStatusChange?.({
-        status: 'disconnected',
-      });
+      for (const status of events) {
+        await mockNativeEventListeners.onShizukuStatusChange?.({ status });
+      }
       return { status: 'connected', started: true };
     });
 

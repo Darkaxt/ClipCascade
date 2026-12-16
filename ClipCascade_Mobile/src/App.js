@@ -53,6 +53,7 @@ import {
   shouldPersistStoppedStateAfterSessionValidation,
   SESSION_STATE,
   classifySessionResponse,
+  isLogoutSuccess,
 } from './ServiceHealth';
 import { LOGIN_EXTRA_CONFIG_KEYS } from './SettingsConfig';
 import SettingsPage from './SettingsPage';
@@ -586,6 +587,7 @@ export default function App() {
         status: response.status,
         body,
         url: response.url,
+        serverUrl: data_s.server_url,
       });
       if (state === SESSION_STATE.VALID) {
         return [
@@ -859,7 +861,12 @@ export default function App() {
         },
         body: formData.toString(),
       });
-      return response.status == 204
+      return isLogoutSuccess({
+        ok: response.ok,
+        status: response.status,
+        url: response.url,
+        serverUrl: data.server_url,
+      })
         ? ''
         : '⚠️ Signed out here; server logout failed: ' + response.status;
     } catch (error) {

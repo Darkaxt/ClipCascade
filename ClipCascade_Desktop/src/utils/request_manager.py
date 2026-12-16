@@ -3,7 +3,7 @@ import logging
 import requests
 from dataclasses import dataclass
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from core.constants import *
 from core.config import Config
 from bs4 import BeautifulSoup
@@ -34,10 +34,30 @@ class SessionValidationResult:
 REQUEST_TIMEOUT_SECONDS = 15
 
 
-def is_login_page_location(location):
-    """True when a redirect points at the server's /login page."""
-    path = urlsplit(location or "").path.rstrip("/")
-    return path == "/login" or path.endswith("/login")
+def _origin_and_path(url):
+    parts = urlsplit(url)
+    default_port = {"http": 80, "https": 443}.get(parts.scheme.lower())
+    try:
+        port = parts.port or default_port
+    except ValueError:
+        return None
+    return (parts.scheme.lower(), (parts.hostname or "").lower(), port), parts.path.rstrip("/")
+
+
+def is_login_page_location(location, server_url):
+    """True when a redirect points at this server's own /login page.
+
+    A sign-in page on another host (a proxy in front of the server) says
+    nothing about the server's session, so only the configured origin and
+    base path count. A relative Location resolves against the server URL.
+    """
+    if not location or not server_url:
+        return False
+    target = _origin_and_path(urljoin(server_url.rstrip("/") + "/", location))
+    server = _origin_and_path(server_url)
+    if target is None or server is None:
+        return False
+    return target[0] == server[0] and target[1] == server[1] + "/login"
 
 
 class RequestManager:
@@ -267,7 +287,7 @@ class RequestManager:
             # the saved login and must not clear it.
             if response.status_code in {401, 403} or (
                 response.status_code in {301, 302, 303, 307, 308}
-                and is_login_page_location(location)
+                and is_login_page_location(location, self.config.data["server_url"])
             ):
                 if response.status_code in {401, 403}:
                     reason = "server rejected saved login"

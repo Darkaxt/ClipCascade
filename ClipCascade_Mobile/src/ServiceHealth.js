@@ -132,19 +132,55 @@ export const SESSION_STATE = Object.freeze({
   UNKNOWN: 'unknown',
 });
 
-// The server redirects an unauthenticated request to its /login page; fetch
-// follows the redirect, so the final URL tells a logged-out session apart
-// from any other unexpected reply (a 204, a proxy or maintenance page).
-const LOGIN_PAGE_URL = /^[^?#]*\/login\/?(?:[?#]|$)/;
+// The server redirects an unauthenticated request to its own /login page;
+// fetch follows the redirect, so the final URL tells a logged-out session
+// apart from any other unexpected reply (a 204, a maintenance page, or a
+// proxy's sign-in page on another host, which says nothing about this
+// server's session). React Native's URL has no host getter, so parse here.
+const ABSOLUTE_URL = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)/i;
+const DEFAULT_PORTS = { http: '80', https: '443' };
 
-export const isLoginPageUrl = url =>
-  typeof url === 'string' && LOGIN_PAGE_URL.test(url);
+const splitUrl = url => {
+  const match = typeof url === 'string' ? ABSOLUTE_URL.exec(url.trim()) : null;
+  if (!match) {
+    return null;
+  }
+  const scheme = match[1].toLowerCase();
+  const hostPort = match[2].slice(match[2].lastIndexOf('@') + 1).toLowerCase();
+  const portMatch = /^(.*?)(?::(\d*))?$/.exec(hostPort);
+  const port = portMatch[2] || DEFAULT_PORTS[scheme] || '';
+  return {
+    origin: `${scheme}://${portMatch[1]}:${port}`,
+    path: match[3].replace(/\/+$/, ''),
+  };
+};
 
-export const classifySessionResponse = ({ ok, status, body, url }) => {
+export const isLoginPageUrl = (url, serverUrl) => {
+  const target = splitUrl(url);
+  const server = splitUrl(serverUrl);
+  return Boolean(
+    target &&
+      server &&
+      target.origin === server.origin &&
+      target.path === `${server.path}/login`,
+  );
+};
+
+// The server answers a cookie logout by redirecting to /login?logout, which
+// fetch follows (HTTP 200); an API-style client may get a 204 instead.
+export const isLogoutSuccess = ({ ok, status, url, serverUrl }) =>
+  status === 204 ||
+  Boolean(
+    ok &&
+      isLoginPageUrl(url, serverUrl) &&
+      /[?&]logout(?:[=&#]|$)/.test(url),
+  );
+
+export const classifySessionResponse = ({ ok, status, body, url, serverUrl }) => {
   if (ok && body === 'OK') {
     return SESSION_STATE.VALID;
   }
-  if (status === 401 || status === 403 || isLoginPageUrl(url)) {
+  if (status === 401 || status === 403 || isLoginPageUrl(url, serverUrl)) {
     return SESSION_STATE.REJECTED;
   }
   return SESSION_STATE.UNKNOWN;
