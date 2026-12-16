@@ -8,6 +8,7 @@ import logging
 from core.constants import *
 
 VERSIONS = "1.0,1.1"
+INBOUND_HEARTBEAT_MS = 20000
 DISCONNECT_JOIN_TIMEOUT_SECONDS = 10
 
 
@@ -34,6 +35,8 @@ class Client:
         self._connectCallback = None
         self.errorCallback = None
         self._ready = Event()
+        self._heartbeat_stop = Event()
+        self._last_stomp_activity = None
         self._thread = None
         self._failure = None
         self._connect_headers = {}
@@ -45,6 +48,7 @@ class Client:
                     sslopt=self._ws_sslopt or {}, ping_interval=20, ping_timeout=10
                 )
             finally:
+                self._heartbeat_stop.set()
                 self.opened = False
                 self.connected = False
                 self._ready.set()
@@ -74,7 +78,20 @@ class Client:
         self._ready.set()
         logging.debug(error)
 
+    def _watch_inbound_heartbeat(self, period):
+        # Allow a full interval of scheduling/network jitter. WebSocket PONGs
+        # never update this timestamp; only STOMP data does.
+        tolerance = 2 * period
+        while not self._heartbeat_stop.is_set():
+            remaining = tolerance - (time.monotonic() - self._last_stomp_activity)
+            if remaining <= 0:
+                logging.warning("Missed negotiated STOMP heartbeat; closing session")
+                self.ws.close()
+                return
+            self._heartbeat_stop.wait(remaining)
+
     def _on_message(self, ws_app, message, *args):
+        self._last_stomp_activity = time.monotonic()
         if message == "\n":  # If message is a newline, it's a heartbeat frame
             logging.debug("Received heartbeat frame")
             self.ws.send("\n")  # Send a heartbeat back to the server
@@ -90,6 +107,11 @@ class Client:
             logging.debug("connected to server " + self.url)
             if self._connectCallback is not None:
                 _results.append(self._connectCallback(frame))
+            outgoing, _, _ = frame.headers.get("heart-beat", "0,0").partition(",")
+            if outgoing.isdecimal() and len(outgoing) <= 10 and int(outgoing) > 0:
+                Thread(target=self._watch_inbound_heartbeat,
+                       args=(max(INBOUND_HEARTBEAT_MS, int(outgoing)) / 1000,),
+                       daemon=True).start()
             self._ready.set()
         elif frame.command == "MESSAGE":
 
@@ -152,7 +174,7 @@ class Client:
         headers = headers if headers is not None else {}
         headers["host"] = self.url
         headers["accept-version"] = VERSIONS
-        headers["heart-beat"] = "0,20000"
+        headers["heart-beat"] = f"0,{INBOUND_HEARTBEAT_MS}"
 
         if login is not None:
             headers["login"] = login
@@ -169,6 +191,7 @@ class Client:
             headers = {}
 
         # self._transmit("DISCONNECT", headers) # comment this
+        self._heartbeat_stop.set()
         self.ws.on_close = None
         self.on_close_callback = None
         self.ws.close()

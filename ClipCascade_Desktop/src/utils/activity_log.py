@@ -23,6 +23,7 @@ class ActivityEvent:
     transport: str = ""
     detail: str = ""
     replayable: bool = False
+    delivery_id: Optional[str] = None
 
 
 class ActivityLog:
@@ -69,6 +70,7 @@ class ActivityLog:
         transport: str = "",
         detail: str = "",
         replay_text: Optional[str] = None,
+        delivery_id: Optional[str] = None,
     ) -> ActivityEvent:
         if self._is_duplicate_payload(status, detail):
             status = "Suppressed"
@@ -83,6 +85,7 @@ class ActivityLog:
             preview=preview or "",
             transport=transport or "",
             detail=detail or "",
+            delivery_id=delivery_id,
         )
         with self._lock:
             if (
@@ -102,7 +105,7 @@ class ActivityLog:
             else:
                 self._rows.insert(0, event)
             del self._rows[self.max_rows :]
-            if replay_text is not None:
+            if replay_text is not None and not (status == "Delivered" and delivery_id is None):
                 self._store_replay_text_locked(event.event_id, replay_text)
             self._prune_replay_text_locked()
             public_event = self._to_public_event_locked(event)
@@ -145,6 +148,17 @@ class ActivityLog:
         if event.replayable == replayable:
             return event
         return replace(event, replayable=replayable)
+
+    def mark_delivered(self, delivery_id: str) -> None:
+        with self._lock:
+            for i, row in enumerate(self._rows):
+                if row.delivery_id == delivery_id and row.status == 'Sent':
+                    self._rows[i] = replace(row, status='Delivered', detail=
+                                            'All targeted clients acknowledged clipboard application')
+
+    def has_delivery(self, delivery_id: str) -> bool:
+        with self._lock:
+            return any(row.delivery_id == delivery_id for row in self._rows)
 
     def snapshot(self) -> List[ActivityEvent]:
         with self._lock:

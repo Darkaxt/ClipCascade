@@ -1,6 +1,8 @@
 import unittest
 import types
 import asyncio
+import json
+from threading import Event, Thread
 from unittest.mock import patch, Mock
 
 from core.config import Config
@@ -39,6 +41,91 @@ class P2PManagerSessionTests(unittest.TestCase):
         asyncio.run(P2PManager._send(holder, 'same text', force=True))
         channel.send.assert_called_once()
         self.assertIn('same text', channel.send.call_args.args[0])
+
+    def make_manager(self):
+        with patch('p2p.p2p_manager.Thread'):
+            manager = P2PManager(Config(), is_login_phase=False, activity_log=ActivityLog())
+        self.addCleanup(manager.loop.close)
+        manager.config.data['cipher_enabled'] = False
+        manager.clipboard_manager = Mock()
+        manager.clipboard_manager.is_remote_clipboard_echo.return_value = False
+        return manager
+
+    def test_stop_interrupts_backoff_and_old_close_cannot_clear_replacement(self):
+        manager = self.make_manager()
+        old = manager.ws_client = Mock()
+        entered = Event()
+        wait = manager._signaling_stop.wait
+        manager._signaling_stop.wait = lambda timeout: (entered.set(), wait(timeout))[1]
+        runner = Thread(target=manager._on_ws_close, args=(old,), daemon=True)
+        with patch.object(manager, '_connect_signaling', return_value=(True, '')) as connect:
+            runner.start()
+            self.assertTrue(entered.wait(2))
+            manager.disconnect()
+            manager.loop.run_until_complete(asyncio.sleep(0))
+            runner.join(2)
+            self.assertFalse(runner.is_alive())
+            connect.assert_not_called()
+            manager.manual_reconnect()
+            connect.assert_called_once_with(manager._signaling_stop)
+        replacement = manager.ws_client = Mock()
+        manager.is_connected = True
+        manager._on_ws_close(old)
+        self.assertIs(manager.ws_client, replacement)
+        self.assertTrue(manager.is_connected)
+
+    def test_windows_wire_and_android_compatible_fragments_preserve_boundary_code_point(self):
+        from p2p.p2p_manager import FRAGMENT_SIZE
+        manager = self.make_manager()
+        channel = Mock(readyState='open')
+        manager.data_channels['peer'] = channel
+        left, right = 'a' * (FRAGMENT_SIZE - 1), '🙂tail'
+        text = left + right
+        asyncio.run(manager._send(text))
+        sent = [json.loads(call.args[0]) for call in channel.send.call_args_list]
+        self.assertEqual([body['payload'] for body in sent], [left, right])
+        self.assertEqual([body['metadata']['index'] for body in sent], [0, 1])
+        for index, chunk in enumerate((left, right)):
+            manager._receive(json.dumps({'type': 'text', 'payload': chunk, 'metadata': {
+                'id': 'android-wire', 'isFragmented': True,
+                'index': index, 'totalFragments': 2, 'combinedRawPayloadSizeInBytes': len(left) + 8,
+            }}))
+        manager.clipboard_manager.base64_to_clipboard.assert_called_once_with(base64_string=text, type_='text')
+
+    def test_invalid_fragment_coordinates_budget_and_expiry_do_not_reach_clipboard(self):
+        from p2p.p2p_manager import MAX_FRAGMENT_COUNT
+        manager = self.make_manager()
+        def receive(index, count=2):
+            manager._receive(json.dumps({'type': 'text', 'payload': 'abc', 'metadata': {
+                'id': 'incomplete', 'isFragmented': True, 'index': index,
+                'totalFragments': count, 'combinedRawPayloadSizeInBytes': 1,
+            }}))
+        receive(-1)
+        receive(0, MAX_FRAGMENT_COUNT + 1)
+        self.assertFalse(manager.receiving_fragments)
+        with patch('p2p.p2p_manager.MAX_FRAGMENT_BUFFER_BYTES', 5):
+            receive(0)
+            receive(1)
+        self.assertFalse(manager.receiving_fragments)
+        with patch('p2p.p2p_manager.FRAGMENT_EXPIRY_SECONDS', 0):
+            receive(0)
+            self.assertTrue(manager.receiving_fragments)
+            manager.loop.run_until_complete(asyncio.sleep(0))
+        self.assertFalse(manager.receiving_fragments)
+        manager.clipboard_manager.base64_to_clipboard.assert_not_called()
+
+    def test_no_recipient_or_closed_channel_is_not_sent(self):
+        manager = self.make_manager()
+        asyncio.run(manager._send('test content'))
+        self.assertEqual(manager.activity_log.snapshot()[0].detail, 'No recipient available')
+        broken = Mock(readyState='open')
+        broken.send.side_effect = RuntimeError('channel closed')
+        manager.data_channels['broken'] = broken
+        asyncio.run(manager._send('test content'))
+        self.assertNotEqual(manager.activity_log.snapshot()[0].status, 'Sent')
+        manager.data_channels['good'] = Mock(readyState='open')
+        asyncio.run(manager._send('test content'))
+        self.assertEqual(manager.activity_log.snapshot()[0].status, 'Sent')
 
     def test_text_transport_rows_retain_private_replay_payload(self):
         activity_log = ActivityLog()

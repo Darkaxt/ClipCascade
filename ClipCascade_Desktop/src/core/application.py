@@ -167,6 +167,7 @@ class Application:
         if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
             Echo("═" * 14 + "\n║ LOGIN FORM ║\n" + "═" * 14)
         while True:
+            raw_password = None
             if (
                 self.config.data.get("cookie") is not None
                 and self.config.data["save_password"]
@@ -232,11 +233,14 @@ class Application:
                     else self.request_manager.get_csrf_token()
                 )
                 self._configure_server_connection()
+                try:
+                    self._configure_encryption_key(raw_password)
+                except ValueError as e:
+                    CustomDialog(str(e), msg_type="error").mainloop()
+                    continue
                 ws_conn_successful, msg = self._get_ws_manager().connect()
                 if ws_conn_successful:
                     self._get_ws_manager().is_login_phase = False
-                    if self.config.data["cipher_enabled"]:
-                        self._configure_encryption_key(raw_password)
                     if not self.config.data["save_password"]:
                         self.config.data["password"] = ""
                     if display_login_success_dialog:

@@ -8,15 +8,10 @@ import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.bridge.ReactContext
 import com.facebook.react.ReactInstanceManager
 import com.facebook.react.devsupport.interfaces.DevSupportManager
-import com.facebook.react.bridge.Arguments
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.facebook.react.defaults.DefaultReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
-import androidx.work.WorkManager
-import androidx.work.PeriodicWorkRequestBuilder
-import java.util.concurrent.TimeUnit
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.PeriodicWorkRequest
+import android.widget.Toast
 import android.util.Log
 import android.net.Uri
 import android.view.View
@@ -27,7 +22,7 @@ import androidx.core.view.WindowInsetsCompat
 class MainActivity : ReactActivity() {
     companion object {
         const val TAG = "ClipCascade"
-        const val WORK_NAME = "schedule_work"
+        const val WORK_NAME = PeriodicRecovery.WORK_NAME
     }
 
     /**
@@ -54,41 +49,25 @@ class MainActivity : ReactActivity() {
             insets
         }
         ViewCompat.requestApplyInsets(content)
-        intent?.let { handleIntent(it) }
+        // A recreated activity (fold/unfold, rotation) gets the same intent
+        // again; only a fresh launch carries a new share.
+        if (savedInstanceState == null) {
+            intent?.let { handleIntent(it) }
+        }
 
         try{
             val bridgeData = AsyncStorageBridge(applicationContext)
             val enablePeriodicChecks = bridgeData.getValue("enable_periodic_checks")?.toBoolean() ?: true
             if(enablePeriodicChecks) { 
-                scheduleJob()
+                PeriodicRecovery.ensureScheduled(applicationContext)
                 if(ScheduleService.hasNotificationPermission(applicationContext) == true) {
                     ScheduleService.removeNotificationIfPresent(applicationContext)
                 }
             } else {
-                WorkManager.getInstance(applicationContext).cancelAllWorkByTag(WORK_NAME)
+                PeriodicRecovery.cancel(applicationContext)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error scheduling job", e)
-        }
-    }
-
-    private fun scheduleJob() {
-        // Check if the work is already scheduled
-        val workInfos = WorkManager.getInstance(applicationContext).getWorkInfosByTag(WORK_NAME).get()
-        if (workInfos.isEmpty() || 
-            (workInfos[0].state != androidx.work.WorkInfo.State.RUNNING && 
-            workInfos[0].state != androidx.work.WorkInfo.State.ENQUEUED)) {
-            // Periodic work request to run every 15 minutes
-            val periodicWorkRequest: PeriodicWorkRequest = PeriodicWorkRequestBuilder<ScheduleService>(15, TimeUnit.MINUTES)
-                .addTag(WORK_NAME)
-                .build()
-
-            WorkManager.getInstance(applicationContext)
-                .enqueueUniquePeriodicWork(
-                    WORK_NAME, 
-                    ExistingPeriodicWorkPolicy.REPLACE, 
-                    periodicWorkRequest
-                )
         }
     }
 
@@ -112,7 +91,7 @@ class MainActivity : ReactActivity() {
         if (Intent.ACTION_SEND == intent.action && "text/plain" == intent.type) {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
             sharedText?.let {
-                sendToReactNative("SHARED_TEXT", "text", it)
+                enqueueShare("SHARED_TEXT", "text", it)
             }
         }
 
@@ -120,7 +99,7 @@ class MainActivity : ReactActivity() {
         else if (Intent.ACTION_PROCESS_TEXT == intent.action && "text/plain" == intent.type) {
             val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
             sharedText?.let {
-                sendToReactNative("SHARED_TEXT", "text", it.toString())
+                enqueueShare("SHARED_TEXT", "text", it.toString())
             }
         }
 
@@ -128,7 +107,7 @@ class MainActivity : ReactActivity() {
         else if (Intent.ACTION_SEND == intent.action && intent.type?.startsWith("image/") == true) {
             val imageUri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             imageUri?.let {
-                sendToReactNative("SHARED_IMAGE", "image", it.toString())
+                enqueueShare("SHARED_IMAGE", "image", it.toString())
             }
         }
         
@@ -136,7 +115,7 @@ class MainActivity : ReactActivity() {
         else if (Intent.ACTION_SEND == intent.action && intent.type != null) {
             val fileUri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             fileUri?.let {
-                sendToReactNative("SHARED_FILES", "files", it.toString())
+                enqueueShare("SHARED_FILES", "files", it.toString())
             }
         }
 
@@ -145,7 +124,7 @@ class MainActivity : ReactActivity() {
             val fileUris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
             fileUris?.let {
                 val uriList = it.map(Uri::toString).joinToString(",")
-                sendToReactNative("SHARED_FILES", "files", uriList)
+                enqueueShare("SHARED_FILES", "files", uriList)
             }
         }
 
@@ -163,14 +142,23 @@ class MainActivity : ReactActivity() {
         }
     }
 
-    // Send data to React Native
-    private fun sendToReactNative(eventName: String, key: String, value: String) {
+    // Queue a share for the sync runner, which takes it once its listeners are
+    // ready (cold start included). With sync off nothing would send it, so say
+    // so instead of dropping it silently.
+    private fun enqueueShare(eventName: String, key: String, value: String) {
+        if (!SyncForegroundService.syncEnabled(applicationContext)) {
+            Toast.makeText(applicationContext, "ClipCascade sync is off: share not sent", Toast.LENGTH_LONG).show()
+            return
+        }
+        PendingShares.add(eventName, key, value)
         val reactContext = reactInstanceManager.currentReactContext
-        reactContext?.let {
-            val params = Arguments.createMap().apply { putString(key, value) }
-            it
-                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-                .emit(eventName, params)
+        try {
+            reactContext
+                ?.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                ?.emit("SHARED_PENDING", null)
+        } catch (e: Exception) {
+            // The runner takes the queue when it starts.
+            Log.w(TAG, "Unable to signal a pending share", e)
         }
     }
 }

@@ -505,10 +505,17 @@ class ClipboardManager:
             IOError: If a file cannot be read or processed.
         """
         base64_encoded_files = {}
+        used_names = set()
         for file_path in file_paths:
             try:
                 if os.path.isfile(file_path):
                     file_name = os.path.basename(file_path)
+                    stem, suffix = os.path.splitext(file_name)
+                    index = 1
+                    while file_name.casefold() in used_names:
+                        file_name = f'{stem} ({index}){suffix}'
+                        index += 1
+                    used_names.add(file_name.casefold())
                     with open(file_path, "rb") as file:
                         encoded_string = base64.b64encode(file.read()).decode("utf-8")
                         base64_encoded_files[file_name] = encoded_string

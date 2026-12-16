@@ -26,6 +26,7 @@ class ActivityWindow(tk.Toplevel):
         self._closed = False
         self._view = 'History'
         self._tooltips = []
+        self._secondary_tooltips = []
         self._events = {}
         self._rendered_rows = None
         self._rendered_secondary = None
@@ -51,13 +52,14 @@ class ActivityWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(1000, self._refresh_loop)
 
-    def _button(self, parent, icon, label, command, primary=False, icon_only=False):
+    def _button(self, parent, icon, label, command, primary=False, icon_only=False, secondary=False):
         button = ttk.Button(parent, text='' if icon_only else label,
                             image=self.icons.get(icon, 'ink' if primary else 'muted'),
                             width=0 if icon_only else 9,
                             compound='left', command=command,
                             style='Accent.TButton' if primary else 'Icon.TButton' if icon_only else 'TButton')
-        self._tooltips.append(HoverTooltip(button, label))
+        tooltips = self._secondary_tooltips if secondary else self._tooltips
+        tooltips.append(HoverTooltip(button, label))
         return button
 
     def _build(self):
@@ -150,6 +152,7 @@ class ActivityWindow(tk.Toplevel):
         self.secondary_body = ttk.Frame(self.secondary_canvas)
         self._secondary_item = self.secondary_canvas.create_window((0, 0), window=self.secondary_body, anchor='nw')
         self.secondary_body.bind('<Configure>', lambda _: self.secondary_canvas.configure(scrollregion=self.secondary_canvas.bbox('all')))
+        self.secondary_body.bind('<MouseWheel>', self._scroll_secondary)
         self.secondary_canvas.bind('<Configure>', self._resize_secondary)
         self.secondary_canvas.bind('<Down>', lambda _: self.secondary_canvas.yview_scroll(1, 'units'))
         self.secondary_canvas.bind('<Up>', lambda _: self.secondary_canvas.yview_scroll(-1, 'units'))
@@ -188,7 +191,13 @@ class ActivityWindow(tk.Toplevel):
         for label in getattr(self, '_secondary_values', []):
             label.configure(wraplength=max(120, min(470, event.width // 2)))
 
+    def _scroll_secondary(self, event):
+        self.secondary_canvas.yview_scroll(-int(event.delta / 120), 'units')
+
     def _render_secondary(self):
+        for tooltip in self._secondary_tooltips:
+            tooltip._hide()
+        self._secondary_tooltips.clear()
         for widget in self.secondary_body.winfo_children():
             widget.destroy()
         self._secondary_values = []
@@ -215,16 +224,17 @@ class ActivityWindow(tk.Toplevel):
         actions = ttk.Frame(self.secondary_body, padding=(0, 24))
         actions.pack(fill='x')
         if self._view == 'Health' and self.on_reconnect:
-            self._button(actions, 'refresh-cw', 'Reconnect', self.on_reconnect).pack(side='left', padx=(0, 8))
+            self._button(actions, 'refresh-cw', 'Reconnect', self.on_reconnect, secondary=True).pack(side='left', padx=(0, 8))
         if self.on_logs:
-            self._button(actions, 'activity', 'Open logs', self.on_logs).pack(side='left', padx=(0, 8))
+            self._button(actions, 'activity', 'Open logs', self.on_logs, secondary=True).pack(side='left', padx=(0, 8))
         if self._view == 'Settings' and self.on_account:
-            self._button(actions, 'user-round', 'Sign out', self._account).pack(side='left')
+            self._button(actions, 'user-round', 'Sign out', self._account, secondary=True).pack(side='left')
         def bind_wheel(widget):
-            widget.bind('<MouseWheel>', lambda event: self.secondary_canvas.yview_scroll(-int(event.delta / 120), 'units'), add='+')
+            widget.bind('<MouseWheel>', self._scroll_secondary)
             for child in widget.winfo_children():
                 bind_wheel(child)
-        bind_wheel(self.secondary_body)
+        for child in self.secondary_body.winfo_children():
+            bind_wheel(child)
 
     def _account(self):
         if self.on_account and messagebox.askyesno('Sign out', 'Sign out of ClipCascade on this device?', parent=self):

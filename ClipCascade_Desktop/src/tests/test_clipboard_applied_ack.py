@@ -84,7 +84,7 @@ class ClipboardAppliedAckTests(unittest.TestCase):
         manager = self.manager()
         waiting, release, acknowledged = threading.Event(), threading.Event(), threading.Event()
         def apply(*args, **kwargs):
-            if not kwargs.get('access_options'):
+            if not kwargs['access_options'].get('wait_for_access'):
                 raise ClipboardBusyError('held by another application')
             waiting.set()
             release.wait()
@@ -112,7 +112,7 @@ class ClipboardAppliedAckTests(unittest.TestCase):
         from clipboard.windows_access import ClipboardApplyCancelled
         def apply(*args, **kwargs):
             options = kwargs.get('access_options')
-            if not options:
+            if not options.get('wait_for_access'):
                 raise ClipboardBusyError('clipboard not accessible')
             waiting.set()
             release.wait()
@@ -139,7 +139,7 @@ class ClipboardAppliedAckTests(unittest.TestCase):
         from clipboard.windows_access import ClipboardApplyCancelled
         def apply(*args, **kwargs):
             options = kwargs.get('access_options')
-            if not options:
+            if not options.get('wait_for_access'):
                 raise ClipboardBusyError('busy')
             waiting.set()
             release.wait()
@@ -160,6 +160,68 @@ class ClipboardAppliedAckTests(unittest.TestCase):
             finally:
                 release.set()
                 manager._pending_clipboard.cancel()
+
+    def test_new_copy_cancels_immediate_apply_during_contention(self):
+        from clipboard.windows_access import ClipboardApplyCancelled
+
+        manager = self.manager()
+        observed = []
+        with patch('stomp_ws.stomp_manager.win32clipboard.GetClipboardSequenceNumber', return_value=100) as sequence:
+            def apply(**kwargs):
+                cancelled = kwargs['access_options']['cancelled']
+                observed.append(cancelled())
+                sequence.return_value = 101
+                if cancelled():
+                    observed.append(True)
+                    raise ClipboardApplyCancelled('newer local copy')
+                return True
+
+            manager.clipboard_manager.base64_to_clipboard = Mock(side_effect=apply)
+            manager._receive(self.frame())
+        self.assertEqual(observed, [False, True])
+        manager.clipboard_manager.base64_to_clipboard.assert_called_once()
+        manager.client.send.assert_not_called()
+        self.assertFalse(manager.delivery.applied)
+
+    def test_replaced_connection_cannot_acknowledge_after_apply(self):
+        manager = self.manager()
+        previous = manager.client
+        replacement = Mock()
+        def apply(**kwargs):
+            manager.client = replacement
+            return True
+        manager.clipboard_manager.base64_to_clipboard = Mock(side_effect=apply)
+        manager._receive(self.frame())
+        previous.send.assert_not_called()
+        replacement.send.assert_not_called()
+        self.assertFalse(manager.delivery.applied)
+
+    def test_out_of_order_ack_updates_original_rows_without_resurrecting_history(self):
+        from utils.activity_log import ActivityLog
+        manager = self.manager()
+        log = manager.activity_log = ActivityLog()
+        def send(text):
+            self.assertTrue(manager.send(text))
+            return json.loads(manager.client.send.call_args.kwargs['body'])['metadata']['deliveryId']
+        def ack(delivery_id):
+            manager._delivery_status(types.SimpleNamespace(body=json.dumps({
+                'protocol': 1, 'kind': 'clipboard_delivery', 'deliveryId': delivery_id,
+                'expected': 1, 'applied': 1, 'complete': True,
+            })))
+        first, second = send('first'), send('second')
+        original = [row.event_id for row in log.snapshot()]
+        ack(second)
+        self.assertEqual([row.status for row in log.snapshot()], ['Delivered', 'Sent'])
+        ack(first)
+        rows = log.snapshot()
+        self.assertEqual([row.status for row in rows], ['Delivered', 'Delivered'])
+        self.assertEqual([row.event_id for row in rows], original)
+        self.assertEqual([log.get_replay_text(row.event_id) for row in rows], ['second', 'first'])
+        third = send('third')
+        log.clear()
+        ack(third)
+        self.assertEqual(log.snapshot(), [])
+        self.assertFalse(log.append('Local', 'Text', 'Delivered', replay_text='').replayable)
 
     def test_delivered_duplicate_suppression_is_invalidated_by_recipient_change(self):
         manager = self.manager()

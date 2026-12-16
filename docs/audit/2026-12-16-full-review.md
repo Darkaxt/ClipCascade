@@ -58,3 +58,33 @@ are fixed in 3.2.0.43.
 - Not run: on-device verification on the Fold7 (not on ADB; the owner installs Android
   updates himself). Windows clipboard checks while the session is locked return
   OpenClipboard error 5, which is expected, so they were not run.
+
+## 3.2.0.43: the deferred findings
+
+Every deferred should, the shared-reader part of #12 and both maintenance findings are
+fixed in 3.2.0.43 (audit base `79a7e42f3e20652bfa4dcf588419e23299258cae`).
+
+| ID (issue) | Fix in 3.2.0.43 |
+|---|---|
+| A9 (#12) | `ClipboardListenerModule`: each logcat reader owns its process and stop flag; a late cleanup only touches its own reader |
+| A12 (#15) | `MainActivity` queues shares natively (`PendingShares`); the runner takes them once (`takePendingShares`, `SHARED_PENDING`), sends when connected, reports shares older than 120 s; sync off shows a toast |
+| A13 (#16) | Android drops only the app's own image file and native-marked writes; the time window is gone; the legacy overlay checks the write-origin marker |
+| A14 (#17) | Android: Received/Applied rows and file clearing only on the first application; completed retries are only re-ACKed |
+| A15 (#18) | Both clients: the Delivered ACK updates the original Sent row by delivery ID and keeps its replay text; status-only rows are never replayable |
+| A16 (#19) | Both clients: P2P signalling retries are bound to their run and socket, rechecked after the backoff and cancelled by Stop |
+| A17 (#20) | Both clients: fragments split at code points; count/index validated; buffered bytes capped; incomplete transfers expire after 60 s; wire format unchanged |
+| A18 (#21) | Both clients: Sent only when a data channel accepted the item, otherwise "No recipient available"; P2P file offers are recorded as Available |
+| A22 (#25) | Windows: a missed STOMP heartbeat closes the client despite WebSocket pongs; Reconnect replaces a client still marked connected |
+| A23 (#26) | Windows: cipher set before connecting (sign-in and enrollment); readiness published before the subscription receipt |
+| A24 (#27) | Windows: an immediate paste is cancelled by a newer copy; ACK checks generation and connection |
+| A25 (#28) | Both clients keep same-basename files distinct ("name (1).ext"); Windows downloads never overwrite an existing file |
+| A26 (#29) | `PeriodicRecovery`: one schedule with `UPDATE`, no blocking query on the UI thread |
+| A27 (#30) | Windows Activity view binds the wheel once and releases tooltips of redrawn rows |
+
+## Checks for 3.2.0.43
+
+- Mobile Jest: 29 suites, 144 tests passed (pipeline gate).
+- Desktop unittest: 130 tests passed (pipeline gate).
+- Android `:app:testReleaseUnitTest :app:lintRelease :app:assembleRelease`: BUILD SUCCESSFUL through the Gradle gate (ticket `842786fc`, attempt 2; 3 classes, 4 tests, 0 failures).
+- Release verification script passed: versions, hashes, Android signer, 40 native libraries unchanged from 3.2.0.42, packaged retry guard, Windows source modules, 52 control assets.
+- Not run: on-device checks on the Fold7 (not on ADB) and a live Android-Windows P2P round trip; fragment compatibility is covered by tests that use the other client's format.

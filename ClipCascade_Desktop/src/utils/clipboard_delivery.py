@@ -27,8 +27,8 @@ class ClipboardDelivery:
         with self._lock:
             state = self.pending.get(self.latest_id)
             if state and not state[2] and state[0] == self.fingerprint(payload, type_):
-                return self.wire_body
-            return None
+                return self.latest_id, self.wire_body
+            return None, None
 
     def remember_body(self, body):
         with self._lock:
@@ -65,6 +65,11 @@ class ClipboardDelivery:
                 return None
             state[2] = True
             return state[3]
+
+    def is_acknowledged(self, delivery_id):
+        with self._lock:
+            state = self.pending.get(delivery_id)
+            return bool(state and state[2])
 
     def was_applied(self, key, fingerprint):
         with self._lock:

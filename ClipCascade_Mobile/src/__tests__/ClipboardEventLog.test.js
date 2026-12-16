@@ -135,3 +135,63 @@ describe('clipboard activity event log', () => {
     expect(JSON.stringify(events)).not.toContain('abc123');
   });
 });
+
+describe('delivery status updates', () => {
+  const { updateClipboardEventStatus } = require('../ClipboardEventLog');
+
+  beforeEach(() => {
+    clearClipboardEvents();
+  });
+
+  test('Delivered updates the Sent row and keeps its replay payload', () => {
+    const sent = appendClipboardEvent({
+      direction: 'outbound', type: 'text', status: 'Sent', content: 'shared text',
+      metadata: { statusDetail: 'Awaiting clipboard application ACK' },
+      operationKey: 'outbound:delivery:d1',
+    });
+    expect(updateClipboardEventStatus('outbound:delivery:d1', {
+      status: 'Delivered',
+      metadata: { statusDetail: 'All targeted clients acknowledged clipboard application' },
+    })).toBe(true);
+    const events = getClipboardEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual(expect.objectContaining({
+      id: sent.id, status: 'Delivered', preview: 'shared text', replayable: true,
+      metadataText: 'All targeted clients acknowledged clipboard application',
+    }));
+    expect(getReplayableText(sent.id)).toBe('shared text');
+  });
+
+  test('an acknowledgement before its Sent row is applied when the row appears', () => {
+    expect(updateClipboardEventStatus('outbound:delivery:early', { status: 'Delivered' })).toBe(false);
+    expect(getClipboardEvents()).toHaveLength(0);
+    appendClipboardEvent({ direction: 'outbound', type: 'text', status: 'Sent', content: 'x',
+      operationKey: 'outbound:delivery:early' });
+    expect(getClipboardEvents()[0]).toEqual(
+      expect.objectContaining({ status: 'Delivered', replayable: true }),
+    );
+  });
+
+  test('an acknowledgement after clearing history adds no row', () => {
+    appendClipboardEvent({ direction: 'outbound', type: 'text', status: 'Sent', content: 'x',
+      operationKey: 'outbound:delivery:gone' });
+    clearClipboardEvents();
+    expect(updateClipboardEventStatus('outbound:delivery:gone', { status: 'Delivered' })).toBe(false);
+    expect(getClipboardEvents()).toHaveLength(0);
+    // Clearing again drops the parked update with the history.
+    clearClipboardEvents();
+    appendClipboardEvent({ direction: 'outbound', type: 'text', status: 'Sent', content: 'x',
+      operationKey: 'outbound:delivery:gone' });
+    expect(getClipboardEvents()[0].status).toBe('Sent');
+  });
+
+  test('status-only and system entries are never replayable', () => {
+    const blank = appendClipboardEvent({ direction: 'outbound', type: 'text', status: 'Delivered', content: '' });
+    const system = appendClipboardEvent({ direction: 'system', type: 'text', status: 'System', content: 'Shizuku connected' });
+    const error = appendClipboardEvent({ direction: 'outbound', type: 'text', status: 'Error' });
+    for (const event of [blank, system, error]) {
+      expect(event.replayable).toBe(false);
+      expect(getReplayableText(event.id)).toBeUndefined();
+    }
+  });
+});

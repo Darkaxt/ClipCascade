@@ -466,9 +466,7 @@ class TaskbarPanel:
 
             # Save each file to the chosen directory
             for filename, file_obj in files.items():
-                file_path = os.path.join(target_directory, filename)
-                with open(file_path, "wb") as f:
-                    f.write(file_obj.getvalue())
+                file_path = self._save_download(target_directory, filename, file_obj)
                 logging.debug(f"Saved: {file_path}")
 
         except Exception as e:
@@ -478,6 +476,30 @@ class TaskbarPanel:
                 msg,
                 msg_type="error",
             ).mainloop()
+
+    @staticmethod
+    def _save_download(directory, name, file_obj):
+        # Reject paths, Windows alternate streams and normalized aliases.
+        if (not name or name in ('.', '..') or name.endswith(('.', ' '))
+                or any(c in name for c in '/\\:')
+                or name.split('.')[0].rstrip().upper() in {
+                    'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
+                    *(f'{prefix}{digit}' for prefix in ('COM', 'LPT') for digit in '123456789¹²³'),
+                }):
+            raise ValueError('Invalid download filename')
+        stem, suffix = os.path.splitext(name)
+        index = 0
+        while True:
+            candidate = name if index == 0 else f'{stem} ({index}){suffix}'
+            path = os.path.join(directory, candidate)
+            try:
+                output = open(path, 'xb')
+            except FileExistsError:
+                index += 1
+                continue
+            with output:
+                output.write(file_obj.getbuffer())
+            return path
 
     def _on_logoff(self, icon, item):
         try:

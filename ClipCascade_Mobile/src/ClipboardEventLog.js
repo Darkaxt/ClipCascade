@@ -6,6 +6,9 @@ let events = [];
 let listeners = new Set();
 let replayTextByEventId = new Map();
 let replayTextBytes = 0;
+// Status updates that arrived before their event (out-of-order acks).
+let pendingStatusByKey = new Map();
+const PENDING_STATUS_LIMIT = 64;
 
 const now = () => Date.now();
 
@@ -109,13 +112,22 @@ const removeReplayText = eventId => {
   replayTextByEventId.delete(eventId);
 };
 
-const storeReplayText = (eventId, type, content) => {
+const storeReplayText = (eventId, type, content, status) => {
   removeReplayText(eventId);
-  if (type !== 'text' || content === undefined || content === null) {
+  // Status-only and system entries carry no clipboard payload to replay.
+  if (
+    type !== 'text' ||
+    status === 'System' ||
+    content === undefined ||
+    content === null
+  ) {
     return;
   }
 
   const text = String(content);
+  if (text === '') {
+    return;
+  }
   const sizeBytes = utf8ByteLength(text);
   if (sizeBytes > CLIPBOARD_REPLAY_CACHE_LIMIT_BYTES) {
     return;
@@ -177,18 +189,60 @@ export const appendClipboardEvent = eventInput => {
         updatedEvent,
         ...events.filter((_, index) => index !== existingIndex),
       ].slice(0, CLIPBOARD_EVENT_LOG_LIMIT);
-      storeReplayText(updatedEvent.id, eventInput.type, eventInput.content);
+      storeReplayText(
+        updatedEvent.id,
+        eventInput.type,
+        eventInput.content,
+        updatedEvent.status,
+      );
       pruneReplayText();
       notifyListeners();
       return toPublicEvent(updatedEvent);
     }
   }
 
+  if (event.operationKey && pendingStatusByKey.has(event.operationKey)) {
+    const pending = pendingStatusByKey.get(event.operationKey);
+    pendingStatusByKey.delete(event.operationKey);
+    applyStatus(event, pending);
+  }
+
   events = [event, ...events].slice(0, CLIPBOARD_EVENT_LOG_LIMIT);
-  storeReplayText(event.id, eventInput.type, eventInput.content);
+  storeReplayText(event.id, eventInput.type, eventInput.content, event.status);
   pruneReplayText();
   notifyListeners();
   return toPublicEvent(event);
+};
+
+const applyStatus = (event, { status, metadata }) => {
+  event.status = status;
+  if (metadata?.statusDetail) {
+    event.metadataText = metadata.statusDetail;
+  }
+};
+
+// Change only the status of the event recorded under operationKey, keeping
+// its preview, position and replay payload. An update for an event not yet
+// recorded is kept and applied when that event is appended; an update for an
+// event removed by clearing history is dropped with the history.
+export const updateClipboardEventStatus = (operationKey, update) => {
+  if (!operationKey) {
+    return false;
+  }
+  const index = events.findIndex(event => event.operationKey === operationKey);
+  if (index === -1) {
+    pendingStatusByKey.delete(operationKey);
+    pendingStatusByKey.set(operationKey, update);
+    while (pendingStatusByKey.size > PENDING_STATUS_LIMIT) {
+      pendingStatusByKey.delete(pendingStatusByKey.keys().next().value);
+    }
+    return false;
+  }
+  const updated = { ...events[index] };
+  applyStatus(updated, update);
+  events = events.map((event, i) => (i === index ? updated : event));
+  notifyListeners();
+  return true;
 };
 
 export const getClipboardEvents = () =>
@@ -201,6 +255,7 @@ export const clearClipboardEvents = () => {
   events = [];
   replayTextByEventId = new Map();
   replayTextBytes = 0;
+  pendingStatusByKey = new Map();
   notifyListeners();
 };
 

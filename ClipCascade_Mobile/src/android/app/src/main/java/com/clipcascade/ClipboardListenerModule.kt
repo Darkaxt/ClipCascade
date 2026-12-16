@@ -30,10 +30,20 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) : ReactCont
     private val debounceTime: Long = 0 // milliseconds (increase to debounce clipboard listener)
     private val activityDebounceTime: Long = 1000 // milliseconds (increase to debounce log cat monitoring)
 
-    // logcat‐reader control
-    private var stopLogcat = false
-    private var logcatThread: Thread? = null
-    private var logcatProcess: Process? = null
+    // logcat‐reader control. Each start gets its own reader, so a late
+    // cleanup of an old reader can never stop or destroy its replacement.
+    private class LogcatReader {
+        @Volatile var stopped = false
+        @Volatile var process: Process? = null
+        var thread: Thread? = null
+
+        fun stop() {
+            stopped = true
+            try { thread?.interrupt() } catch (_: Exception) {}
+            try { process?.destroy() } catch (_: Exception) {}
+        }
+    }
+    private var logcatReader: LogcatReader? = null
     
 
     override fun getName(): String {
@@ -89,21 +99,27 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) : ReactCont
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P &&
             ContextCompat.checkSelfPermission(reactApplicationContext, Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED
         ) {
-            // If already stopping, reset flag
-            stopLogcat = false
+            logcatReader?.stop()
+            val owned = LogcatReader()
+            logcatReader = owned
 
             // Start a single dedicated thread
-            logcatThread = Thread {
+            owned.thread = Thread {
                 try {
                     val timeStamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
                         .format(Date())
-                    logcatProcess = Runtime.getRuntime().exec(
+                    val process = Runtime.getRuntime().exec(
                         arrayOf("logcat", "-T", timeStamp, "ClipboardService:E", "*:S")
                     )
-                    val reader = BufferedReader(InputStreamReader(logcatProcess!!.inputStream))
+                    owned.process = process
+                    if (owned.stopped) {
+                        process.destroy()
+                        return@Thread
+                    }
+                    val reader = BufferedReader(InputStreamReader(process.inputStream))
                     var line: String? = null
                     reader.use { br ->
-                        while (!stopLogcat && br.readLine().also { line = it } != null) {
+                        while (!owned.stopped && br.readLine().also { line = it } != null) {
                             if (line!!.contains(BuildConfig.APPLICATION_ID)) {
                                 val currentTime = System.currentTimeMillis()
                                 if (currentTime - lastActivityStartTime > activityDebounceTime) {
@@ -117,12 +133,11 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) : ReactCont
                         }
                     }
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    if (!owned.stopped) e.printStackTrace()
                 } finally {
                     try {
-                        logcatProcess?.destroy()
+                        owned.process?.destroy()
                     } catch (_: Exception) {}
-                    stopLogcat = false
                 }
             }.apply {
                 isDaemon = true
@@ -140,16 +155,9 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) : ReactCont
             isListening = false
         }
 
-        // 2) Tear down logcat‐reader thread & process
-        stopLogcat = true
-        try {
-            logcatThread?.interrupt()
-        } catch (_: Exception) {}
-        try {
-            logcatProcess?.destroy()
-        } catch (_: Exception) {}
-        logcatThread = null
-        logcatProcess = null
+        // 2) Tear down this module's current logcat reader only
+        logcatReader?.stop()
+        logcatReader = null
     }
 
 

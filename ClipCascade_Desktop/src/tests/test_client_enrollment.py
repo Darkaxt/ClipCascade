@@ -76,7 +76,7 @@ class ClientEnrollmentTest(unittest.TestCase):
         self.assertEqual(config.data["password"], "")
         self.assertEqual(config.data["csrf_token"], "")
         self.assertIsNone(config.data["cookie"])
-        self.assertIsNone(config.data["hashed_password"])
+        self.assertEqual(config.data["hashed_password"], b"\x22" * 32)
         self.assertEqual(
             posted_payload["passwordHash"],
             CipherManager.string_to_sha3_512_lowercase_hex("account-password"),

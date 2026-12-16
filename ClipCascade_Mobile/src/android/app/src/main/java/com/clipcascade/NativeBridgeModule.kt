@@ -6,10 +6,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.Promise
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.PeriodicWorkRequest
-import androidx.work.PeriodicWorkRequestBuilder
-import androidx.work.WorkManager
+import com.facebook.react.bridge.Arguments
 import android.webkit.CookieManager
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -34,7 +31,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.SecureRandom
-import java.util.concurrent.TimeUnit
 
 
 class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
@@ -182,21 +178,28 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
     
     @ReactMethod
     fun stopWorkManager() {
-        WorkManager.getInstance(reactApplicationContext).cancelAllWorkByTag(MainActivity.WORK_NAME)
+        PeriodicRecovery.cancel(reactApplicationContext)
     }
 
     @ReactMethod
     fun startWorkManager() {
-        val periodicWorkRequest: PeriodicWorkRequest = PeriodicWorkRequestBuilder<ScheduleService>(15, TimeUnit.MINUTES)
-            .addTag(MainActivity.WORK_NAME)
-            .build()
+        PeriodicRecovery.ensureScheduled(reactApplicationContext)
+    }
 
-        WorkManager.getInstance(reactApplicationContext)
-            .enqueueUniquePeriodicWork(
-                MainActivity.WORK_NAME,
-                ExistingPeriodicWorkPolicy.REPLACE,
-                periodicWorkRequest
-            )
+    // Share and Process Text actions queued by MainActivity; taking them
+    // removes them, so each one is delivered once.
+    @ReactMethod
+    fun takePendingShares(promise: Promise) {
+        val result = Arguments.createArray()
+        for (item in PendingShares.take()) {
+            result.pushMap(Arguments.createMap().apply {
+                putString("event", item.event)
+                putString("key", item.key)
+                putString("value", item.value)
+                putDouble("receivedAt", item.receivedAt.toDouble())
+            })
+        }
+        promise.resolve(result)
     }
 
     @ReactMethod

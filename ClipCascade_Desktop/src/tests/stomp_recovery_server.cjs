@@ -6,7 +6,8 @@ server.on('connection', socket => {
   socket.on('message', data => {
     const frame = data.toString();
     if (frame.startsWith('CONNECT\n')) {
-      socket.send('CONNECTED\nversion:1.1\nheart-beat:0,0\n\n\0');
+      const heartbeat = process.argv[2] === 'silent-broker' ? '150,0' : '0,0';
+      socket.send(`CONNECTED\nversion:1.1\nheart-beat:${heartbeat}\n\n\0`);
     } else if (frame.startsWith('SEND\n')) {
       console.log('sent');
     }

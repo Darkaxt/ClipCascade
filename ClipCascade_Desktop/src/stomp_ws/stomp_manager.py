@@ -167,11 +167,23 @@ class STOMPManager(WSInterface):
             return False, msg
 
     def _subscribe(self, client):
-        self._pending_clipboard.cancel()
-        client.subscribe(destination=SUBSCRIPTION_DESTINATION, callback=self._receive)
-        self.delivery.reset()
-        client.subscribe(destination='/user/queue/clipboard-delivery', callback=self._delivery_status)
-        attach_client_health(client, APP_VERSION)
+        with self._state_lock:
+            if self.disconnected or self.client is not client:
+                raise ConnectionError("Superseded STOMP handshake")
+            self._pending_clipboard.cancel()
+            self.delivery.reset()
+            # This callback runs on the reader. Publish readiness before the
+            # subscription can deliver, without waiting for connect() to return.
+            self.is_connected = True
+        try:
+            client.subscribe(destination=SUBSCRIPTION_DESTINATION,
+                             callback=lambda frame: self._receive(frame, client))
+            client.subscribe(destination='/user/queue/clipboard-delivery',
+                             callback=lambda frame: self._delivery_status(frame, client))
+            attach_client_health(client, APP_VERSION)
+        except Exception:
+            self.is_connected = False
+            raise
 
     def _on_close(self, client=None):
         with self._state_lock:
@@ -233,7 +245,7 @@ class STOMPManager(WSInterface):
                 self._pending_clipboard.cancel()
                 if force or not self.delivery.should_suppress(payload, payload_type):
                     preview = ActivityLog.preview_payload(payload, payload_type)
-                    body = None if force else self.delivery.retry_body(payload, payload_type)
+                    delivery_id, body = (None, None) if force else self.delivery.retry_body(payload, payload_type)
                     if body is None:
                         delivery_id = self.delivery.begin(payload, payload_type)
                         if self.config.data["cipher_enabled"]:
@@ -244,6 +256,8 @@ class STOMPManager(WSInterface):
                                            "metadata": {"deliveryId": delivery_id}})
                         self.delivery.remember_body(body)
                     self.client.send(destination=SEND_DESTINATION, body=body)
+                    if self.activity_log is not None and self.activity_log.has_delivery(delivery_id):
+                        return True
                     self.append_activity(
                         "Local",
                         payload_type,
@@ -251,7 +265,10 @@ class STOMPManager(WSInterface):
                         preview,
                         "Awaiting clipboard application ACK",
                         replay_text=replay_text,
+                        delivery_id=delivery_id,
                     )
+                    if self.activity_log is not None and self.delivery.is_acknowledged(delivery_id):
+                        self.activity_log.mark_delivered(delivery_id)
                     return True
                 else:
                     self.append_activity(
@@ -267,23 +284,32 @@ class STOMPManager(WSInterface):
             self.append_activity("Local", payload_type, "Error", "", str(e))
         return False
 
-    def _delivery_status(self, frame):
+    def _delivery_status(self, frame, client=None):
         try:
-            type_ = self.delivery.acknowledge(json.loads(frame.body))
-            if type_:
-                self.append_activity('Local', type_, 'Delivered', '',
-                                     'All targeted clients acknowledged clipboard application')
+            message = json.loads(frame.body)
+            with self._state_lock:
+                if client is not None and (client is not self.client or not self.is_connected):
+                    return
+                if self.delivery.acknowledge(message) and self.activity_log is not None:
+                    self.activity_log.mark_delivered(message['deliveryId'])
         except (ValueError, TypeError, AttributeError):
             logging.warning('Ignored malformed clipboard delivery state')
 
-    def _ack_applied(self, metadata):
-        self.client.send(destination='/app/clipboard-ack', body=json.dumps({
+    def _ack_applied(self, client, metadata):
+        client.send(destination='/app/clipboard-ack', body=json.dumps({
             'protocol': 1, 'ackType': 'clipboard_applied',
             'deliveryId': metadata['deliveryId'], 'sourceSessionId': metadata['sourceSessionId'],
         }))
 
-    def _defer_received(self, generation, key, sequence, payload, payload_type, metadata, acknowledged):
-        client = self.client
+    def _ack_current_apply(self, client, generation, key, fingerprint, metadata):
+        with self._state_lock:
+            if (not self.is_connected or self.client is not client
+                    or not self._pending_clipboard.is_current(generation)):
+                return
+            self.delivery.mark_applied(key, fingerprint)
+        self._ack_applied(client, metadata)
+
+    def _defer_received(self, client, generation, key, sequence, payload, payload_type, metadata, acknowledged):
         self.append_activity('Remote', payload_type, 'Pending', '',
                              'Windows clipboard unavailable; waiting for access')
 
@@ -296,10 +322,8 @@ class STOMPManager(WSInterface):
                     payload, payload_type, access_options={
                         'wait_for_access': True, 'cancelled': superseded,
                     })
-                if applied and self._pending_clipboard.is_current(generation) and self.client is client and self.is_connected:
-                    if acknowledged:
-                        self.delivery.mark_applied(key[:2], key[2])
-                        self._ack_applied(metadata)
+                if applied and acknowledged:
+                    self._ack_current_apply(client, generation, key[:2], key[2], metadata)
             except ClipboardApplyCancelled:
                 self.append_activity('Remote', payload_type, 'Superseded', '',
                                      'Pending application replaced by newer clipboard or connection state')
@@ -309,9 +333,10 @@ class STOMPManager(WSInterface):
 
         self._pending_clipboard.defer(generation, key, apply)
 
-    def _receive(self, frame: any) -> str:
+    def _receive(self, frame: any, client=None) -> str:
+        client = self.client if client is None else client
         try:
-            if self.is_connected:
+            if self.is_connected and self.client is client:
                 body = json.loads(frame.body)
                 payload = body["payload"]
                 payload_type = body.get("type", "text")
@@ -330,7 +355,8 @@ class STOMPManager(WSInterface):
                 fingerprint = self.delivery.fingerprint(payload, payload_type)
                 delivery_key = (origin, delivery_id)
                 if acknowledged_protocol and self.delivery.was_applied(delivery_key, fingerprint):
-                    self._ack_applied(metadata)
+                    if self.is_connected and self.client is client:
+                        self._ack_applied(client, metadata)
                     return
                 pending_key = (*delivery_key, fingerprint)
                 if self._pending_clipboard.contains(pending_key):
@@ -346,19 +372,29 @@ class STOMPManager(WSInterface):
                     replay_text=replay_text,
                 )
                 if acknowledged_protocol or self.clipboard_manager.has_clipboard_changed(payload):
+                    options = {}
+                    if PLATFORM == WINDOWS:
+                        options['access_options'] = {'cancelled': lambda: (
+                            not self._pending_clipboard.is_current(generation)
+                            or not self.is_connected or self.client is not client
+                            or win32clipboard.GetClipboardSequenceNumber() != sequence
+                        )}
                     try:
                         applied = self.clipboard_manager.base64_to_clipboard(
-                            base64_string=payload, type_=payload_type
+                            base64_string=payload, type_=payload_type, **options
                         )
                     except Exception as error:
+                        if PLATFORM == WINDOWS and isinstance(error, ClipboardApplyCancelled):
+                            self.append_activity('Remote', payload_type, 'Superseded', '',
+                                                 'Newer clipboard or connection state')
+                            return
                         if PLATFORM != WINDOWS or not isinstance(error, ClipboardBusyError):
                             raise
-                        self._defer_received(generation, pending_key, sequence, payload, payload_type,
-                                             metadata, acknowledged_protocol)
+                        self._defer_received(client, generation, pending_key, sequence, payload,
+                                             payload_type, metadata, acknowledged_protocol)
                         return
                     if applied and acknowledged_protocol:
-                        self.delivery.mark_applied(delivery_key, fingerprint)
-                        self._ack_applied(metadata)
+                        self._ack_current_apply(client, generation, delivery_key, fingerprint, metadata)
                 else:
                     self.append_activity(
                         "Remote",
@@ -391,6 +427,7 @@ class STOMPManager(WSInterface):
         preview: str = "",
         detail: str = "",
         replay_text: str = None,
+        delivery_id: str = None,
     ):
         if self.activity_log is not None:
             self.activity_log.append(
@@ -401,12 +438,18 @@ class STOMPManager(WSInterface):
                 transport="P2S",
                 detail=detail,
                 replay_text=replay_text,
+                delivery_id=delivery_id,
             )
 
     def manual_reconnect(self):
-        if not self.is_auto_reconnecting:
-            self.disconnected = False
-            self._reconnect_stop.clear()
+        self.disconnected = False
+        self._reconnect_stop.clear()
+        with self._connect_lock:
+            if self.disconnected:
+                return
+            with self._state_lock:
+                self.is_connected = False
+                self._pending_clipboard.cancel()
             self.connect()
 
     def disconnect(self):

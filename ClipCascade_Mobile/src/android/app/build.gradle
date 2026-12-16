@@ -83,8 +83,8 @@ android {
         applicationId "com.darkaxt.clipcascade"
         minSdkVersion 26
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 3020042
-        versionName "3.2.0.42"
+        versionCode 3020043
+        versionName "3.2.0.43"
     }
     signingConfigs {
         debug {

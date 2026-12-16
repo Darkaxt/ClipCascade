@@ -98,6 +98,26 @@ class RecoveryTests(unittest.TestCase):
                 server.stdin.flush()
             server.communicate()
 
+    def test_silent_stomp_broker_is_retired_despite_websocket_pongs(self):
+        server = subprocess.Popen(
+            ['node', str(Path(__file__).with_name('stomp_recovery_server.cjs')), 'silent-broker'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        pong, closed = threading.Event(), threading.Event()
+        client = Client(f'ws://127.0.0.1:{server.stdout.readline().strip()}', on_close_callback=closed.set)
+        client.ws.on_pong = lambda *_: pong.set()
+        run = client.ws.run_forever
+        client.ws.run_forever = lambda **kw: run(sslopt=kw['sslopt'], ping_interval=.05, ping_timeout=.02)
+        try:
+            with patch('stomp_ws.client.INBOUND_HEARTBEAT_MS', 150):
+                client.connect(timeout=2000)
+                self.assertTrue(pong.wait(2), 'WebSocket did not respond to ping')
+                self.assertTrue(closed.wait(3), 'silent STOMP broker was not retired')
+                self.assertFalse(client.connected)
+        finally:
+            client.disconnect()
+            server.communicate('stop\n', timeout=5)
+
     def test_stale_close_cannot_disconnect_replacement(self):
         manager = STOMPManager(Config(), is_login_phase=False)
         old = object()

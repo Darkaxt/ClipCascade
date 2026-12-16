@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
+from threading import RLock
 
 from utils.connection_notifications import ConnectionNotifications
 
@@ -114,17 +115,19 @@ class ConnectionNotificationTests(unittest.TestCase):
 
         holder = SimpleNamespace(
             ws_client=Mock(), is_connected=True, disconnected=False,
-            is_login_phase=False, _suppress_auto_reconnect_once=False,
-            connection_notifications=self.policy, connect=Mock(),
+            is_login_phase=False, _signaling_lock=RLock(),
+            _signaling_stop=Mock(), _connect_signaling=Mock(),
+            connection_notifications=self.policy,
             loop=Mock(), _prepare_reconnect_bootstrap=Mock(),
             _restart_dc_heartbeat=Mock(),
         )
-        with patch('p2p.p2p_manager.time.sleep'):
-            P2PManager._on_ws_close(holder, holder.ws_client)
-        holder.connect.assert_called_once()
+        holder._signaling_stop.wait.return_value = False
+        P2PManager._on_ws_close(holder, holder.ws_client)
+        holder._connect_signaling.assert_called_once_with(holder._signaling_stop)
         timer = FakeTimer.instances[-1]
         self.notify.assert_not_called()
         with patch('p2p.p2p_manager.asyncio.run_coroutine_threadsafe'):
-            P2PManager._on_ws_open(holder, Mock())
+            holder.ws_client = Mock()
+            P2PManager._on_ws_open(holder, holder.ws_client)
         timer.fire()
         self.notify.assert_not_called()

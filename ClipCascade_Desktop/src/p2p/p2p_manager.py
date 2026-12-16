@@ -5,7 +5,7 @@ import websocket
 import asyncio
 import uuid
 
-from threading import Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from typing import Dict, List, Optional
 from core.config import Config
 from interfaces.ws_interface import WSInterface
@@ -31,6 +31,11 @@ if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
 else:
     from gui.tray import TaskbarPanel
 
+MAX_FRAGMENT_BUFFER_BYTES = 64 * 1024 * 1024
+MAX_FRAGMENT_COUNT = (MAX_FRAGMENT_BUFFER_BYTES + FRAGMENT_SIZE - 4) // (FRAGMENT_SIZE - 3)
+FRAGMENT_EXPIRY_SECONDS = 60
+
+
 class P2PManager(WSInterface):
     def __init__(self, config: Config, is_login_phase=True, activity_log: ActivityLog = None):
         self.config = config
@@ -53,12 +58,17 @@ class P2PManager(WSInterface):
         self.is_connected = False
         self.disconnected = False
         self.is_auto_reconnecting = False
-        self._suppress_auto_reconnect_once = False
+        self._signaling_lock = RLock()
+        self._signaling_stop = Event()
+        self._mesh_cleanup_lock = asyncio.Lock()
         self.is_clipboard_monitoring_on = False
 
         # Fragment variables
         self.sending_fragment_id = ""  # The id of the fragment currently being sent
-        self.receiving_fragments: dict = {}  # Mapping: fragmentid:str -> fragment:list[str]
+        self.receiving_fragments = {}
+        self._fragment_transfer = None
+        self._fragment_bytes = 0
+        self._fragment_expiry = None
         self.sending_fragment_stats: str = None
         self.receiving_fragment_stats: str = None
 
@@ -187,60 +197,69 @@ class P2PManager(WSInterface):
         return True, ""
 
     def connect(self) -> tuple[bool, str]:
-        """
-        Connects to the P2P websocket signaling server.
-        """
-        try:
-            if self.ws_client is not None:
-                if self.is_connected:
-                    return True, ""
-                try:
-                    self.ws_client.close()
-                except Exception:
-                    pass
-                self.ws_client = None
+        with self._signaling_lock:
+            if self.is_login_phase and self.disconnected:
+                self._signaling_stop = Event()
+                self.disconnected = False
+            run = self._signaling_stop
+        return self._connect_signaling(run)
 
+    def _open_signaling(self):
+        self.ws_client = websocket.WebSocketApp(
+            url=self.config.data["websocket_url"],
+            header=self.request_manager.auth_headers(),
+            on_open=self._on_ws_open,
+            on_error=self._on_ws_error,
+            on_message=self._on_ws_message,
+            on_close=self._on_ws_close,
+        )
+
+        ws_run_kw = {
+            "ping_interval": P2P_WS_PING_INTERVAL_SEC,
+            "ping_timeout": P2P_WS_PING_TIMEOUT_SEC,
+        }
+        ws_sslopt = websocket_sslopt_for_config(self.config)
+        if ws_sslopt:
+            ws_run_kw["sslopt"] = ws_sslopt
+        Thread(
+            target=self.ws_client.run_forever,
+            kwargs=ws_run_kw,
+            daemon=True,
+        ).start()
+
+        if not self.is_clipboard_monitoring_on:
+            # Start clipboard monitoring
+            self.is_clipboard_monitoring_on = True
+            self.clipboard_manager.on_copy(self.send)
+
+    def _connect_signaling(self, run) -> tuple[bool, str]:
+        ws = None
+        try:
+            with self._signaling_lock:
+                if run is not self._signaling_stop or run.is_set() or self.disconnected:
+                    return False, 'Websocket disconnected'
+                if self.ws_client is not None and self.is_connected:
+                    return True, ''
             session_ok, msg = self._validate_saved_session_before_connect()
             if not session_ok:
                 return False, msg
-
-            self.disconnected = False
-            self.ws_client = websocket.WebSocketApp(
-                url=self.config.data["websocket_url"],
-                header=self.request_manager.auth_headers(),
-                on_open=self._on_ws_open,
-                on_error=self._on_ws_error,
-                on_message=self._on_ws_message,
-                on_close=self._on_ws_close,
-            )
-
-            ws_run_kw = {
-                "ping_interval": P2P_WS_PING_INTERVAL_SEC,
-                "ping_timeout": P2P_WS_PING_TIMEOUT_SEC,
-            }
-            ws_sslopt = websocket_sslopt_for_config(self.config)
-            if ws_sslopt:
-                ws_run_kw["sslopt"] = ws_sslopt
-            Thread(
-                target=self.ws_client.run_forever,
-                kwargs=ws_run_kw,
-                daemon=True,
-            ).start()
-
-            if not self.is_clipboard_monitoring_on:
-                # Start clipboard monitoring
-                self.is_clipboard_monitoring_on = True
-                self.clipboard_manager.on_copy(self.send)
+            with self._signaling_lock:
+                if run is not self._signaling_stop or run.is_set() or self.disconnected:
+                    return False, 'Websocket disconnected'
+                if self.ws_client is not None:
+                    return True, ''
+                self._open_signaling()
+                ws = self.ws_client
 
             if not self.is_login_phase:
                 return True, ""
 
             total_ms = 0
-            while self.is_connected is False:
-                time.sleep(0.25)
+            while not self.is_connected:
+                if run.wait(0.25) or self.ws_client is not ws:
+                    return False, 'Websocket disconnected'
                 total_ms += 250
                 if 0 < WEBSOCKET_TIMEOUT < total_ms:
-                    self.ws_client.close()
                     raise TimeoutError(
                         f"Connection to {self.config.data['websocket_url']} timed out"
                     )
@@ -250,36 +269,43 @@ class P2PManager(WSInterface):
             msg = f"Failed to connect websocket: {e}"
             logging.error(msg)
             try:
-                self.ws_close()
+                if ws is not None:
+                    self.ws_close(expected=ws)
             except Exception:
                 pass
             return False, msg
 
     def _on_ws_close(self, ws, *args):
-        self.ws_client = None
-        self.is_connected = False
-        if self._suppress_auto_reconnect_once:
-            self._suppress_auto_reconnect_once = False
-            return
-        # Auto Reconnect
-        if not self.is_login_phase and not self.disconnected:
+        with self._signaling_lock:
+            if ws is not self.ws_client:
+                return
+            self.ws_client = None
+            self.is_connected = False
+            if self.is_login_phase or self.disconnected:
+                return
+            run = self._signaling_stop
             self.is_auto_reconnecting = True
             self.connection_notifications.lost()
-            time.sleep(RECONNECT_WS_TIMER)  # seconds
-            self.connect()
+        if not run.wait(RECONNECT_WS_TIMER):
+            self._connect_signaling(run)
 
     def manual_reconnect(self):
-        if not self.is_auto_reconnecting:
+        with self._signaling_lock:
+            self._signaling_stop.set()
+            run = self._signaling_stop = Event()
             self.disconnected = False
-            self._suppress_auto_reconnect_once = self.ws_client is not None
-            self.ws_close()
-            self.is_connected = False
-            self.connect()
+            ws = self._detach_signaling()
+        if ws is not None:
+            ws.close()
+        self._connect_signaling(run)
 
     def _on_ws_message(self, ws, message):
-        self.schedule_task(self._on_ws_message_async(message))
+        if ws is self.ws_client and not self.disconnected:
+            self.schedule_task(self._on_ws_message_async(message, ws))
 
-    async def _on_ws_message_async(self, message):
+    async def _on_ws_message_async(self, message, ws=None):
+        if ws is not None and (ws is not self.ws_client or self.disconnected):
+            return
         try:
             data = json.loads(message)
             msg_type = data.get("type")
@@ -308,26 +334,30 @@ class P2PManager(WSInterface):
         except Exception as e:
             logging.error(f"Failed to handle websocket message: {e}")
 
-    async def _prepare_reconnect_bootstrap(self):
+    async def _prepare_reconnect_bootstrap(self, ws):
         """
         Runs on the asyncio signaling loop thread.
         Resets bootstrap state and tears down old mesh without clobbering newer
         ASSIGNED_ID / PEER_LIST values that may arrive during cleanup.
         """
-        self.my_peer_id = None
-        self._pending_peer_list = None
-        await self._cleanup_peer_connections(clear_bootstrap_state=False)
+        async with self._mesh_cleanup_lock:
+            if self.ws_client is not ws or self.disconnected:
+                return
+            self.my_peer_id = None
+            self._pending_peer_list = None
+            self.reset_receiving_fragments()
+            await self._cleanup_peer_connections(clear_bootstrap_state=False)
 
     def _on_ws_open(self, ws, *args):
         try:
-            if self.disconnected:
-                self.disconnect()
+            if self.disconnected or ws is not self.ws_client:
+                ws.close()
                 return
 
             # Tear down WebRTC after any signaling reconnect so PEER_LIST recreates PCs.
             try:
                 fut = asyncio.run_coroutine_threadsafe(
-                    self._prepare_reconnect_bootstrap(), self.loop
+                    self._prepare_reconnect_bootstrap(ws), self.loop
                 )
                 # Upper bound: N peers * P2P_PC_CLOSE_TIMEOUT + margin;
                 fut.result(timeout=90)
@@ -337,10 +367,13 @@ class P2PManager(WSInterface):
                     e if str(e) else type(e).__name__,
                 )
 
-            self.is_connected = True
-            self.is_auto_reconnecting = False
-            self.loop.call_soon_threadsafe(self._restart_dc_heartbeat)
-            self.connection_notifications.connected()
+            with self._signaling_lock:
+                if self.disconnected or ws is not self.ws_client:
+                    return
+                self.is_connected = True
+                self.is_auto_reconnecting = False
+                self.loop.call_soon_threadsafe(self._restart_dc_heartbeat)
+                self.connection_notifications.connected()
         except Exception as e:
             logging.error(f"Failed to open P2P signaling session: {e}")
 
@@ -358,40 +391,39 @@ class P2PManager(WSInterface):
         except Exception as e:
             logging.error(f"Failed to send websocket message: {e}")
 
-    def ws_close(self):
-        if self.ws_client is not None:
-            self.ws_client.close()
-            self.ws_client = None
+    def _detach_signaling(self):
+        ws, self.ws_client = self.ws_client, None
+        self.is_connected = False
+        self.is_auto_reconnecting = False
+        return ws
+
+    def ws_close(self, expected=None):
+        with self._signaling_lock:
+            if expected is not None and self.ws_client is not expected:
+                return
+            ws = self._detach_signaling()
+        if ws is not None:
+            ws.close()
 
     def disconnect(self):
-        self.connection_notifications.reset()
-        self.schedule_task(self._disconnect())
-
-    async def _disconnect(self):
-        """
-        Stops the clipboard manager, closes the WebSocket,
-        closes all data channels, clears all peer-related data,
-        and resets P2P tracking variables.
-        """
-        try:
-            self.clipboard_manager.reset_duplicate_detector()
+        with self._signaling_lock:
             self.disconnected = True
+            self._signaling_stop.set()
+            ws = self._detach_signaling()
             self.connection_notifications.reset()
-
-            # Close the websocket
-            try:
-                self.ws_close()
-                self.is_connected = False
-                logging.info("Websocket disconnected")
-            except Exception as e:
-                pass  # silent catch
-
-            # Cleanup peer connections
-            await self._cleanup_peer_connections()
-
-            # Stop the clipboard manager
+            self.clipboard_manager.reset_duplicate_detector()
             self.clipboard_manager.stop()
             self.is_clipboard_monitoring_on = False
+            self.schedule_task(self._disconnect(ws))
+
+    async def _disconnect(self, ws):
+        try:
+            if ws is not None:
+                ws.close()
+            async with self._mesh_cleanup_lock:
+                if self.disconnected:
+                    await self._cleanup_peer_connections()
+                    self.reset_receiving_fragments()
         except Exception as e:
             logging.error(f"Failed to disconnect websocket: {e}")
 
@@ -736,7 +768,7 @@ class P2PManager(WSInterface):
 
         @channel.on("message")
         def on_message(message):
-            self._receive(message)
+            self._receive(message, channel)
 
         @channel.on("close")
         def on_close():
@@ -792,6 +824,7 @@ class P2PManager(WSInterface):
                 }
 
                 self.sending_fragment_id = metadata["id"]
+                recipients = [ch for ch in self.data_channels.values() if ch.readyState == 'open']
                 for fragment in fragments:
                     if self.sending_fragment_id != metadata["id"]:
                         break
@@ -805,10 +838,21 @@ class P2PManager(WSInterface):
                     )
                     metadata["index"] += 1
 
-                    # Send to all open DataChannels
-                    for peer_id, channel in self.data_channels.items():
-                        if channel.readyState == "open":
-                            channel.send(body)
+                    accepted = []
+                    for channel in recipients:
+                        if channel.readyState == 'open':
+                            try:
+                                channel.send(body)
+                            except Exception:
+                                logging.debug('Data channel did not accept clipboard fragment', exc_info=True)
+                            else:
+                                accepted.append(channel)
+                    recipients = accepted
+                    if not recipients:
+                        self.reset_sending_fragment_id()
+                        self.append_activity('Local', payload_type, 'Error', preview,
+                                             'No recipient available', replay_text=replay_text)
+                        return
 
                     if metadata["isFragmented"]:
                         self.sending_fragment_stats = (
@@ -838,10 +882,45 @@ class P2PManager(WSInterface):
             self.append_activity("Local", payload_type, "Error", "", str(e))
 
     def reset_receiving_fragments(self):
-        self.receiving_fragments = {}
+        self.receiving_fragments.clear()
+        self._fragment_transfer = None
+        self._fragment_bytes = 0
+        if self._fragment_expiry is not None:
+            self._fragment_expiry.cancel()
+            self._fragment_expiry = None
         self.receiving_fragment_stats = None
 
-    def _receive(self, frame: any) -> str:
+    def _accept_fragment(self, source, metadata, payload_type, payload):
+        transfer_id = metadata.get('id')
+        count, index = metadata.get('totalFragments'), metadata.get('index')
+        size = len(payload.encode('utf-8'))
+        if (not isinstance(transfer_id, str) or not 1 <= len(transfer_id) <= 128
+                or type(count) is not int or not 2 <= count <= MAX_FRAGMENT_COUNT
+                or type(index) is not int or not 0 <= index < count
+                or not 0 < size <= FRAGMENT_SIZE):
+            return None
+        transfer = (source, transfer_id, count, payload_type, metadata['combinedRawPayloadSizeInBytes'])
+        if self._fragment_transfer != transfer:
+            if self._fragment_transfer is not None and index != 0:
+                return None
+            self.reset_receiving_fragments()
+            self._fragment_transfer = transfer
+            self._fragment_expiry = self.loop.call_later(FRAGMENT_EXPIRY_SECONDS, self.reset_receiving_fragments)
+        if index in self.receiving_fragments:
+            return None
+        if self._fragment_bytes + size > MAX_FRAGMENT_BUFFER_BYTES:
+            self.reset_receiving_fragments()
+            return None
+        self.receiving_fragments[index] = payload
+        self._fragment_bytes += size
+        self.receiving_fragment_stats = f'{len(self.receiving_fragments)}/{count}'
+        if len(self.receiving_fragments) == count:
+            assembled = ''.join(self.receiving_fragments[i] for i in range(count))
+            self.reset_receiving_fragments()
+            return assembled
+        return None
+
+    def _receive(self, frame: any, source=None) -> str:
         try:
             body = json.loads(frame)
             if isinstance(body, dict) and body.get("_cc_keepalive") is True:
@@ -864,28 +943,9 @@ class P2PManager(WSInterface):
                 )
                 return
 
-            # Fragmented message handling
-            if metadata is not None and metadata["isFragmented"]:
-                self.receiving_fragment_stats = (
-                    f"{metadata['index'] + 1}/{metadata['totalFragments']}"
-                )
-                if metadata["id"] in self.receiving_fragments:
-                    self.receiving_fragments[metadata["id"]][metadata["index"]] = payload
-                    if metadata["index"] == metadata["totalFragments"] - 1:
-                        if all(s != "" for s in self.receiving_fragments[metadata["id"]]):
-                            payload = "".join(self.receiving_fragments[metadata["id"]])
-                        else:
-                            self.reset_receiving_fragments()
-                            logging.error(
-                                "Failed to receive: One or more fragments are missing or clipboard has changed."
-                            )
-                            return
-                    else:
-                        return
-                else:
-                    self.reset_receiving_fragments()
-                    self.receiving_fragments[metadata["id"]] = [""] * metadata["totalFragments"]
-                    self.receiving_fragments[metadata["id"]][metadata["index"]] = payload
+            if metadata is not None and metadata.get('isFragmented') is True:
+                payload = self._accept_fragment(source, metadata, payload_type, payload)
+                if payload is None:
                     return
 
             if self.config.data["cipher_enabled"]:
@@ -961,12 +1021,21 @@ class P2PManager(WSInterface):
         Returns:
             list[str]: A list of string fragments.
         """
-        # Encode the string to bytes to accurately split by byte size
-        s_bytes = s.encode("utf-8")
-        fragments = [
-            s_bytes[i : i + fragment_size].decode("utf-8", errors="ignore")
-            for i in range(0, len(s_bytes), fragment_size)
-        ]
+        if fragment_size <= 0:
+            raise ValueError('Fragment size must be positive')
+        data = s.encode('utf-8')
+        if not data:
+            return ['']
+        fragments = []
+        start = 0
+        while start < len(data):
+            end = min(start + fragment_size, len(data))
+            while end < len(data) and data[end] & 0xC0 == 0x80:
+                end -= 1
+            if end == start:
+                raise ValueError('Fragment cannot fit a complete UTF-8 code point')
+            fragments.append(data[start:end].decode('utf-8'))
+            start = end
         return fragments
 
     @staticmethod

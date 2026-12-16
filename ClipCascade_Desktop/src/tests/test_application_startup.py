@@ -59,6 +59,32 @@ class ApplicationSavedAuthStartupTests(unittest.TestCase):
         self.assertFalse(app.stomp_manager.is_login_phase)
         app.stomp_manager.connect.assert_called_once_with()
 
+    def test_interactive_login_initializes_cipher_before_connect(self):
+        from core.config import Config
+        from utils.client_enrollment import encode_sync_encryption_key
+
+        app = self.build_application(None)
+        app.config = Config()
+        app.request_manager = Mock()
+        app.request_manager.has_api_key.return_value = True
+        app.request_manager.validate_session_result.return_value = SessionValidationResult(valid=True, reason='valid')
+        app.request_manager.login.return_value = (True, '', None)
+        app._configure_encryption_key = Application._configure_encryption_key.__get__(app)
+        app.config.data['sync_encryption_key'] = encode_sync_encryption_key(b'k' * 32)
+
+        def connect():
+            self.assertEqual(app.config.data['hashed_password'], b'k' * 32)
+            return True, ''
+
+        app.stomp_manager.connect.side_effect = connect
+        def enter_password():
+            app.config.data['password'] = 'test-password'
+
+        with patch('core.application.LoginForm') as login, patch('core.application.CustomDialog'):
+            login.return_value.mainloop.side_effect = enter_password
+            app.authenticate_and_connect()
+        app.stomp_manager.connect.assert_called_once()
+
     def test_saved_api_key_connection_failure_does_not_open_login(self):
         app = self.build_application(
             SessionValidationResult(valid=True, reason="saved login active")

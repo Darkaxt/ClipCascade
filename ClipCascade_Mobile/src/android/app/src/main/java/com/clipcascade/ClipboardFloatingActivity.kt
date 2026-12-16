@@ -85,7 +85,9 @@ class ClipboardFloatingActivity : AppCompatActivity() {
 
     private fun getClipboardContent() {
         val clip = clipboardManager.primaryClip
-        if (clip != null && clip.itemCount > 0) {
+        // Our own writes (received items) carry the local marker: never echo them back.
+        if (clip != null && clip.itemCount > 0 && !ClipboardWriteOrigin.isLocal(
+                clip.description?.extras?.getString(ClipboardWriteOrigin.EXTRA))) {
 
             val description = clip.description
             if (description == null) {

@@ -119,5 +119,5 @@ def enroll_client(config, raw_password: str, client_name: str = None) -> dict:
     config.data["cookie"] = None
     config.data["csrf_token"] = ""
     config.data["password"] = ""
-    config.data["hashed_password"] = None
+    config.data["hashed_password"] = CipherManager.sync_encryption_key_to_bytes(sync_encryption_key)
     return response_payload

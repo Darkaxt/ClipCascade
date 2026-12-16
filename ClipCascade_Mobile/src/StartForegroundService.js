@@ -33,13 +33,14 @@ import {
 import {
   appendClipboardEvent,
   clearClipboardEvents,
+  updateClipboardEventStatus,
 } from './ClipboardEventLog';
 import {
   clearClipboardEchoSuppression,
-  createLocalImageEchoGuard,
-  setClipboardEchoSuppression,
-  shouldSuppressClipboardEcho,
+  isLocalClipboardImageUri,
 } from './ClipboardEchoSuppression';
+import { createFragmentAssembler, splitUtf8Fragments } from './P2PFragments';
+import { disambiguateFileName } from './ClipboardFileNames';
 import { createClipboardDuplicateSuppression } from './ClipboardDuplicateSuppression';
 import { createClipboardDelivery, hasClipboardDelivery } from './ClipboardDelivery';
 import { consumeLocalClipboardReplay } from './LocalClipboardReplay';
@@ -78,12 +79,19 @@ import { getInstalledAppVersion } from './AppVersion';
 import { registerClipboardResender, notifyClipboardResendState } from './ClipboardResend';
 
 const STOMP_RECOVERY_CHECK_INTERVAL_MS = 60000;
+// A share queued natively while the runner was not ready is sent only if it
+// becomes sendable within this time; otherwise the user is told.
+const PENDING_SHARE_MAX_AGE_MS = 120000;
+const SHARE_DEDUP_WINDOW_MS = 5000;
+const P2P_RECEIVE_HARD_CAP_BYTES = 256 * 1024 * 1024;
+const P2P_INCOMPLETE_TRANSFER_TTL_MS = 60000;
 const foregroundServiceLifecycle = createForegroundServiceLifecycle();
 
 function cleanupClipboardListeners() {
   DeviceEventEmitter.removeAllListeners('SHARED_TEXT');
   DeviceEventEmitter.removeAllListeners('SHARED_IMAGE');
   DeviceEventEmitter.removeAllListeners('SHARED_FILES');
+  DeviceEventEmitter.removeAllListeners('SHARED_PENDING');
   DeviceEventEmitter.removeAllListeners('onClipboardChange');
   DeviceEventEmitter.removeAllListeners('onShizukuStatusChange');
 }
@@ -151,7 +159,6 @@ let syncTaskEntry = null;
           warnServiceLifecycle('failed to clear inactive service notification', error);
         }
         const textEncoder = new TextEncoder();
-        const textDecoder = new TextDecoder();
         clearClipboardEvents();
         await clearClipboardEchoSuppression({
           setValue: setDataInAsyncStorage,
@@ -170,7 +177,6 @@ let syncTaskEntry = null;
 
         const clipboardDuplicateSuppression =
           createClipboardDuplicateSuppression();
-        const localImageEchoGuard = createLocalImageEchoGuard();
         let files_in_memory = null;
         let websocket_status_notification_toggle = false;
         let p2pMsg = null; // p2p status message
@@ -192,6 +198,7 @@ let syncTaskEntry = null;
         let isResendConnected = () => false;
         let getP2PStatusMessage = null;
         let isP2PStatusMsgChanged = false;
+        let expireP2PFragments = null;
 
         // get data from async storage
         const initialSettings = await getMultipleDataFromAsyncStorage([
@@ -401,46 +408,19 @@ let syncTaskEntry = null;
           });
         };
 
-        const setLocalClipboardEchoSuppression = async (
-          type_,
-          contentHash = '',
-        ) => {
-          await setClipboardEchoSuppression({
-            setValue: setDataInAsyncStorage,
-            type: type_,
-            contentHash,
-          });
-        };
-
-        const shouldSuppressLocalClipboardEcho = async (type_, content) => {
-          return shouldSuppressClipboardEcho({
-            getValue: getDataFromAsyncStorage,
-            hashCB,
-            type: type_,
-            content,
-          });
-        };
-
-        const clearLocalClipboardEchoSuppression = async () => {
-          await clearClipboardEchoSuppression({
-            setValue: setDataInAsyncStorage,
-          });
-        };
-
-        const resetLocalClipboardEchoGuards = async () => {
-          localImageEchoGuard.clear();
-          await clearLocalClipboardEchoSuppression();
-        };
-
-        // fragment string into chunks
-        const fragmentString = async (str, fragmentSize) => {
-          const bytes = textEncoder.encode(str); // convert to UTF-8 bytes
-          const fragments = [];
-          for (let i = 0; i < bytes.length; i += fragmentSize) {
-            const chunk = bytes.slice(i, i + fragmentSize);
-            fragments.push(textDecoder.decode(chunk));
+        // Encode the selected files as { uniqueName: base64 }. Two files with
+        // the same basename from different folders both survive.
+        const encodeOutboundFiles = async clipContent => {
+          const temp = createSafeKeyStore();
+          const usedNames = new Set();
+          for (const file_path of getOutboundFilePaths(clipContent)) {
+            const name = disambiguateFileName(
+              await NativeBridgeModule.getFileName(file_path),
+              usedNames,
+            );
+            temp[name] = await NativeBridgeModule.getFileAsBase64(file_path);
           }
-          return fragments;
+          return JSON.stringify(temp);
         };
 
         // generate uuid
@@ -556,82 +536,143 @@ let syncTaskEntry = null;
           return false;
         };
 
-        // Event triggered when text content is shared with the app. (or) when text selection popup menu action is invoked
-        DeviceEventEmitter.addListener('SHARED_TEXT', async event => {
+        // Shared content (Share sheet / Process Text). The native side queues
+        // each share and emits a payload-free SHARED_PENDING; the old
+        // SHARED_TEXT/IMAGE/FILES payload events are still handled.
+        const SHARE_TYPES = {
+          SHARED_TEXT: { key: 'text', type: 'text' },
+          SHARED_IMAGE: { key: 'image', type: 'image' },
+          SHARED_FILES: { key: 'files', type: 'files' },
+        };
+        const recentShares = new Map(); // `${type}|${value}` -> handled at
+        const isRecentShare = (type_, value) => {
+          const now = Date.now();
+          for (const [key, at] of recentShares) {
+            if (now - at > SHARE_DEDUP_WINDOW_MS) {
+              recentShares.delete(key);
+            }
+          }
+          return recentShares.has(`${type_}|${value}`);
+        };
+        const rememberShare = (type_, value) => {
+          recentShares.set(`${type_}|${value}`, Date.now());
+        };
+
+        const handleSharedContent = async (type_, clipContent) => {
           try {
-            const clipContent = event.text;
-            if (clipContent) {
-              await appendActivityEvent({
-                direction: 'outbound',
-                type: 'text',
-                status: 'Detected',
-                content: clipContent,
-              });
-              /**
-               * Sometimes `Clipboard.setString` is invoked before the app is fully opened, leading to an unauthorized state.
-               * To handle this, implement a fail-safe mechanism that retries sending clipboard content only when it hasn't been successfully sent yet.
-               * If both events are triggered successfully, the content won't be sent twice because the same content is hashed, ensuring that identical data is only processed once.
-               */
+            if (!clipContent || isRecentShare(type_, clipContent)) {
+              return;
+            }
+            rememberShare(type_, clipContent);
+            await appendActivityEvent({
+              direction: 'outbound',
+              type: type_,
+              status: 'Detected',
+              content: type_ === 'text' ? clipContent : undefined,
+              metadata:
+                type_ === 'text'
+                  ? {}
+                  : await getOutboundClipboardMetadata(clipContent, type_),
+            });
+            if (type_ === 'text') {
               Clipboard.setString(clipContent);
-              await sendClipBoard(clipContent, 'text');
             }
+            await sendClipBoard(clipContent, type_);
           } catch (e) {
             await setDataInAsyncStorage(
               'wsStatusMessage',
               '❌ Outbound Error: ' + e,
             );
-            await appendActivityError('outbound', 'text', e);
+            await appendActivityError('outbound', type_, e);
           }
-        });
+        };
 
-        // Event listener triggered when image is shared with the app.
-        DeviceEventEmitter.addListener('SHARED_IMAGE', async event => {
-          try {
-            const clipContent = event.image;
-            if (clipContent) {
-              await appendActivityEvent({
-                direction: 'outbound',
-                type: 'image',
-                status: 'Detected',
-                metadata: await getOutboundClipboardMetadata(
-                  clipContent,
-                  'image',
-                ),
-              });
-              await sendClipBoard(clipContent, 'image');
-            }
-          } catch (e) {
-            await setDataInAsyncStorage(
-              'wsStatusMessage',
-              '❌ Outbound Error: ' + e,
-            );
-            await appendActivityError('outbound', 'image', e);
-          }
-        });
+        for (const [eventName, { key, type: shareType }] of Object.entries(
+          SHARE_TYPES,
+        )) {
+          DeviceEventEmitter.addListener(eventName, event =>
+            handleSharedContent(shareType, event?.[key]),
+          );
+        }
 
-        // Event listener triggered when files are shared with the app.
-        DeviceEventEmitter.addListener('SHARED_FILES', async event => {
-          try {
-            const clipContent = event.files;
-            if (clipContent) {
-              await appendActivityEvent({
-                direction: 'outbound',
-                type: 'files',
-                status: 'Detected',
-                metadata: await getOutboundClipboardMetadata(
-                  clipContent,
-                  'files',
-                ),
-              });
-              await sendClipBoard(clipContent, 'files');
-            }
-          } catch (e) {
-            await setDataInAsyncStorage(
-              'wsStatusMessage',
-              '❌ Outbound Error: ' + e,
-            );
-            await appendActivityError('outbound', 'files', e);
+        // Queued shares wait here until the transport can send them.
+        let heldShares = [];
+        let sharesReady = false;
+        let shareTakeChain = Promise.resolve();
+        let shareProcessing = null;
+        const showShareNotSentNotification = async () => {
+          await notifee.displayNotification({
+            title: 'Share not sent: ClipCascade was not ready',
+            android: {
+              channelId: 'ClipCascade_Connection_Status',
+              smallIcon: 'ic_small_icon',
+              pressAction: { id: 'default', launchActivity: 'default' },
+            },
+          });
+        };
+        const processHeldShares = () => {
+          if (shareProcessing) {
+            return shareProcessing;
           }
+          if (heldShares.length === 0) {
+            return Promise.resolve();
+          }
+          const processing = (async () => {
+            await Promise.resolve(); // let the assignment below happen first
+            try {
+              while (heldShares.length > 0) {
+                const item = heldShares[0];
+                const age = Date.now() - Number(item.receivedAt);
+                if (!(age <= PENDING_SHARE_MAX_AGE_MS)) {
+                  heldShares.shift();
+                  await showShareNotSentNotification();
+                  await appendActivityEvent({
+                    direction: 'outbound',
+                    type: SHARE_TYPES[item.event].type,
+                    status: 'Error',
+                    metadata: {
+                      statusDetail: 'Share not sent: ClipCascade was not ready',
+                    },
+                  });
+                  continue;
+                }
+                if (!sharesReady || !isResendConnected()) {
+                  return;
+                }
+                heldShares.shift();
+                await handleSharedContent(SHARE_TYPES[item.event].type, item.value);
+              }
+            } finally {
+              if (shareProcessing === processing) {
+                shareProcessing = null;
+              }
+            }
+          })();
+          shareProcessing = processing;
+          return processing;
+        };
+        // Serialised: each take removes what it returns, so a share is
+        // delivered once.
+        const takePendingShares = () => {
+          shareTakeChain = shareTakeChain
+            .then(async () => {
+              const items =
+                (await NativeBridgeModule.takePendingShares?.()) || [];
+              for (const item of Array.isArray(items) ? items : []) {
+                const shareType = SHARE_TYPES[item?.event];
+                if (shareType && item.key === shareType.key && item.value) {
+                  heldShares.push(item);
+                }
+              }
+            })
+            .catch(error => {
+              warnServiceLifecycle('failed to take pending shares', error);
+            })
+            .then(() => processHeldShares());
+          return shareTakeChain;
+        };
+        DeviceEventEmitter.addListener('SHARED_PENDING', () => {
+          takePendingShares();
         });
 
         let clipboardOnChange = null;
@@ -802,11 +843,11 @@ let syncTaskEntry = null;
               ) {
                 return;
               }
+              // Text echoes are dropped natively by the write-origin marker;
+              // an image echo is identified by the app's own cache URI.
               if (
-                await shouldSuppressLocalClipboardEcho(
-                  params.type,
-                  params.content,
-                )
+                params.type === 'image' &&
+                isLocalClipboardImageUri(params.content)
               ) {
                 return;
               }
@@ -1029,6 +1070,38 @@ let syncTaskEntry = null;
           });
         };
 
+        const outboundDeliveryKey = deliveryId => `outbound:delivery:${deliveryId}`;
+
+        // Apply an inbound item: text and images go to the clipboard (the
+        // native write carries the write-origin marker), files are offered
+        // for download and recorded as Available, not Applied.
+        const applyInboundClipboard = async (cb, type_, inboundMetadata, operationKey) => {
+          if (!(await validateClipboardSize(cb, type_, 'Inbound'))) { return false; }
+          if (type_ === 'text') {
+            await NativeBridgeModule.copyTextToClipboard(cb);
+          } else if (type_ === 'image') {
+            await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(cb);
+          } else if (type_ === 'files') {
+            await showFilesDownloadNotification('📥 Download File(s)');
+            files_in_memory = cb;
+            await setDataInAsyncStorage('filesAvailableToDownload', 'true');
+            await appendActivityEvent({ direction: 'inbound', type: type_, status: 'Available',
+              content: cb, metadata: { ...inboundMetadata, statusDetail: 'File download queued; not applied to clipboard' }, operationKey });
+            return false;
+          } else {
+            return false;
+          }
+          await appendActivityEvent({
+            direction: 'inbound',
+            type: type_,
+            status: 'Applied',
+            content: cb,
+            metadata: inboundMetadata,
+            operationKey,
+          });
+          return true;
+        };
+
         if (server_mode === 'P2S') {
           stompDisconnectedSince = Date.now();
           const markStompDisconnected = () => {
@@ -1053,13 +1126,17 @@ let syncTaskEntry = null;
               clipboardDelivery.resetOutbound();
               stompClient.subscribe('/user/queue/clipboard-delivery', async frame => {
                 try {
-                  const deliveredType = clipboardDelivery.acknowledge(JSON.parse(frame.body));
-                  if (deliveredType) {
-                    await appendActivityEvent({ direction: 'outbound', type: deliveredType, status: 'Delivered',
-                      content: '', metadata: { statusDetail: 'All targeted clients acknowledged clipboard application' } });
+                  const ack = JSON.parse(frame.body);
+                  if (clipboardDelivery.acknowledge(ack)) {
+                    // Mark the original Sent row; its replay payload stays.
+                    updateClipboardEventStatus(outboundDeliveryKey(ack.deliveryId), {
+                      status: 'Delivered',
+                      metadata: { statusDetail: 'All targeted clients acknowledged clipboard application' },
+                    });
                   }
                 } catch { /* A malformed control frame must not interrupt clipboard sync. */ }
               });
+              processHeldShares();
               stompDisconnectedSince = null;
               lastStompRecoveryAt = 0;
               intentionalStompReconnect = false;
@@ -1069,7 +1146,6 @@ let syncTaskEntry = null;
               // Subscribe to a topic
               stompClient.subscribe(SUBSCRIPTION_DESTINATION, async message => {
                 try {
-                  await clearFiles();
                   await setDataInAsyncStorage(
                     'wsStatusMessage',
                     '✅ Connected - Subscribed',
@@ -1098,59 +1174,28 @@ let syncTaskEntry = null;
                     // hash clipboard content
                     const hcb = await hashCB(cb);
                     const operationKey = `inbound:${type_}:${hcb}`;
-                    if (!hasClipboardDelivery(body.metadata) && !(await newCB(hcb))) {
+                    const tracked = hasClipboardDelivery(body.metadata);
+                    if (!tracked && !(await newCB(hcb))) {
                       return;
                     }
 
-                    await appendActivityEvent({
-                      direction: 'inbound',
-                      type: type_,
-                      status: 'Received',
-                      content: cb,
-                      metadata: inboundMetadata,
-                      operationKey,
-                    });
-
-                    // validate clipboard size
+                    // Visible side effects happen only for the first
+                    // application; a retry of a completed delivery is only
+                    // re-acknowledged and leaves newer file offers and the
+                    // existing activity rows alone.
                     const applied = await clipboardDelivery.applyOnce(body.metadata, cb, type_, async () => {
-                      if (!(await validateClipboardSize(cb, type_, 'Inbound'))) { return false; }
-                      // set clipboard content
-                      if (type_ === 'text') {
-                        await setLocalClipboardEchoSuppression(type_, hcb);
-                        await NativeBridgeModule.copyTextToClipboard(cb);
-                      } else if (type_ === 'image') {
-                        await setLocalClipboardEchoSuppression(type_, hcb);
-                        localImageEchoGuard.arm();
-                        await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
-                          cb,
-                        );
-                      } else if (type_ === 'files') {
-                        await showFilesDownloadNotification(
-                          '📥 Download File(s)',
-                        );
-
-                        files_in_memory = cb;
-                        await setDataInAsyncStorage(
-                          'filesAvailableToDownload',
-                          'true',
-                        );
-                        await appendActivityEvent({ direction: 'inbound', type: type_, status: 'Available',
-                          content: cb, metadata: { ...inboundMetadata, statusDetail: 'File download queued; not applied to clipboard' }, operationKey });
-                        return false;
-                      } else {
-                        return false;
-                      }
+                      await clearFiles();
                       await appendActivityEvent({
                         direction: 'inbound',
                         type: type_,
-                        status: 'Applied',
+                        status: 'Received',
                         content: cb,
                         metadata: inboundMetadata,
                         operationKey,
                       });
-                      return true;
+                      return applyInboundClipboard(cb, type_, inboundMetadata, operationKey);
                     });
-                    if (applied && hasClipboardDelivery(body.metadata)) {
+                    if (applied && tracked) {
                       stompClient.publish({ destination: '/app/clipboard-ack', body: JSON.stringify({
                         protocol: 1, ackType: 'clipboard_applied', deliveryId: body.metadata.deliveryId,
                         sourceSessionId: body.metadata.sourceSessionId,
@@ -1158,7 +1203,6 @@ let syncTaskEntry = null;
                     }
                   }
                 } catch (e) {
-                  await resetLocalClipboardEchoGuards();
                   await setDataInAsyncStorage(
                     'wsStatusMessage',
                     '❌ Inbound Error: ' + e,
@@ -1187,7 +1231,6 @@ let syncTaskEntry = null;
             onDisconnect: async () => {
               logServiceLifecycle('STOMP disconnected');
               markStompDisconnected();
-              await resetLocalClipboardEchoGuards();
               await setDataInAsyncStorage('wsStatusMessage', 'Disconnected');
             },
             onStompError: async frame => {
@@ -1197,7 +1240,6 @@ let syncTaskEntry = null;
                 headers: frame?.headers,
                 body: frame?.body,
               });
-              await resetLocalClipboardEchoGuards();
               await setDataInAsyncStorage(
                 'wsStatusMessage',
                 '❌ STOMP Error: ' + JSON.stringify(frame, null, 2),
@@ -1206,7 +1248,6 @@ let syncTaskEntry = null;
             onWebSocketError: async event => {
               markStompDisconnected();
               warnServiceLifecycle('WebSocket error', event);
-              await resetLocalClipboardEchoGuards();
               await setDataInAsyncStorage(
                 'wsStatusMessage',
                 '❌ WebSocket Error: ' + JSON.stringify(event, null, 2),
@@ -1218,7 +1259,6 @@ let syncTaskEntry = null;
                 code: event?.code,
                 reason: event?.reason,
               });
-              await resetLocalClipboardEchoGuards();
               const reason = event?.reason || 'closed by client';
               await setDataInAsyncStorage(
                 'wsStatusMessage',
@@ -1259,9 +1299,6 @@ let syncTaskEntry = null;
             let outboundMetadata = {};
             try {
               await clearFiles();
-              if (!options.manualResend && await shouldSuppressLocalClipboardEcho(type_, clipContent)) {
-                return;
-              }
 
               outboundMetadata = await getOutboundClipboardMetadata(
                 originalClipContent,
@@ -1307,60 +1344,39 @@ let syncTaskEntry = null;
                     clipContent,
                   );
                 } else if (type_ === 'files') {
-                  const temp = createSafeKeyStore();
-                  const file_paths = clipContent
-                    .split(',')
-                    .filter(item => item.trim() !== '');
-
-                  for (const file_path of file_paths) {
-                    temp[await NativeBridgeModule.getFileName(file_path)] =
-                      await NativeBridgeModule.getFileAsBase64(file_path);
-                  }
-                  clipContent = JSON.stringify(temp);
+                  clipContent = await encodeOutboundFiles(clipContent);
                 }
 
                 if (!clipboardDelivery.shouldSuppress(clipContent, type_) || options.manualResend) {
-                  if (localImageEchoGuard.shouldSuppress(type_)) {
-                    await appendActivityEvent({
-                      direction: 'outbound',
-                      type: type_,
-                      status: 'Ignored',
-                      content: originalClipContent,
-                      metadata: {
-                        ...outboundMetadata,
-                        statusDetail: 'Local image echo suppressed',
-                      },
-                    });
-                  } else {
-                    const message = await clipboardDelivery.prepare(clipContent, type_, async () => {
-                      const deliveryId = await generateUuid();
-                      const wirePayload = cipher_enabled === 'true' ? await encrypt(clipContent) : clipContent;
-                      return { id: deliveryId, body: JSON.stringify({
-                        payload: String(wirePayload), type: type_, metadata: { deliveryId },
-                      }) };
-                    }, Boolean(options.manualResend));
+                  const message = await clipboardDelivery.prepare(clipContent, type_, async () => {
+                    const deliveryId = await generateUuid();
+                    const wirePayload = cipher_enabled === 'true' ? await encrypt(clipContent) : clipContent;
+                    return { id: deliveryId, body: JSON.stringify({
+                      payload: String(wirePayload), type: type_, metadata: { deliveryId },
+                    }) };
+                  }, Boolean(options.manualResend));
 
-                    await setDataInAsyncStorage(
-                      'wsStatusMessage',
-                      '✅ Connected - Broadcasting',
-                    );
+                  await setDataInAsyncStorage(
+                    'wsStatusMessage',
+                    '✅ Connected - Broadcasting',
+                  );
 
-                    // send
-                    stompClient.publish({
-                      destination: SEND_DESTINATION,
-                      body: message.body,
-                    });
-                    await appendActivityEvent({
-                      direction: 'outbound',
-                      type: type_,
-                      status: 'Sent',
-                      content: originalClipContent,
-                      metadata: options.manualResend
-                        ? { ...outboundMetadata, statusDetail: 'Manual resend' }
-                        : { ...outboundMetadata, statusDetail: 'Awaiting clipboard application ACK' },
-                    });
-                    return true;
-                  }
+                  // send
+                  stompClient.publish({
+                    destination: SEND_DESTINATION,
+                    body: message.body,
+                  });
+                  await appendActivityEvent({
+                    direction: 'outbound',
+                    type: type_,
+                    status: 'Sent',
+                    content: originalClipContent,
+                    metadata: options.manualResend
+                      ? { ...outboundMetadata, statusDetail: 'Manual resend' }
+                      : { ...outboundMetadata, statusDetail: 'Awaiting clipboard application ACK' },
+                    operationKey: outboundDeliveryKey(message.id),
+                  });
+                  return true;
                 } else {
                   await appendActivityEvent({
                     direction: 'outbound',
@@ -1375,7 +1391,6 @@ let syncTaskEntry = null;
                 }
               }
             } catch (e) {
-              await resetLocalClipboardEchoGuards();
               if (
                 options.backend === 'shizuku' &&
                 (type_ === 'image' || type_ === 'files')
@@ -1446,7 +1461,19 @@ let syncTaskEntry = null;
 
           // Fragment variables
           let sendingFragmentId = '';
-          let receivingFragments = createSafeKeyStore(); // Map: fragmentId -> array of strings (ordered)
+          // Inbound fragments: validated metadata, bounded buffered bytes and
+          // expiry of incomplete transfers.
+          const receivingFragments = createFragmentAssembler({
+            getMaxBytes: () => {
+              const limit = runtimeSettings.max_clipboard_size_local_limit_bytes;
+              // Wire text is larger than the raw clipboard (base64, encryption).
+              return limit >= 0
+                ? Math.min(P2P_RECEIVE_HARD_CAP_BYTES, limit * 2 + 65536)
+                : P2P_RECEIVE_HARD_CAP_BYTES;
+            },
+            fragmentSize: FRAGMENT_SIZE,
+            ttlMs: P2P_INCOMPLETE_TRANSFER_TTL_MS,
+          });
           let sendingFragmentStats = null;
           let receivingFragmentStats = null;
 
@@ -1472,7 +1499,7 @@ let syncTaskEntry = null;
           };
 
           const resetReceivingFragments = async () => {
-            receivingFragments = createSafeKeyStore();
+            receivingFragments.reset();
             receivingFragmentStats = null;
             await resetP2PMsg();
           };
@@ -1489,6 +1516,9 @@ let syncTaskEntry = null;
             notifyClipboardResendState();
             isP2PStatusMsgChanged = true;
             await p2pStatusMessageChanged();
+            if (liveConnectionsCount > 0) {
+              processHeldShares();
+            }
           };
 
           const runSerializedPeerOp = (peerId, op) => {
@@ -1574,14 +1604,37 @@ let syncTaskEntry = null;
             }
           }
 
+          // Callbacks act only for the socket they were attached to and only
+          // while this run is the live one; Stop and run replacement cancel a
+          // scheduled reconnect.
+          let signalingStopped = false;
+          let signalingRetryTimer = null;
+          const signalingActive = socket =>
+            !signalingStopped &&
+            !serviceRun.isCancellationRequested() &&
+            wsSignalingClient === socket;
+          const cancelSignalingRetry = () => {
+            if (signalingRetryTimer != null) {
+              clearTimeout(signalingRetryTimer);
+              signalingRetryTimer = null;
+            }
+          };
           const initializeWebSocketSignalingClient = async () => {
-            if (wsSignalingClient == null) {
+            if (
+              wsSignalingClient == null &&
+              !signalingStopped &&
+              !serviceRun.isCancellationRequested()
+            ) {
               const websocketOptions = buildWebSocketOptions(authSettings);
-              wsSignalingClient = websocketOptions
+              const socket = websocketOptions
                 ? new WebSocket(websocket_url, [], websocketOptions)
                 : new WebSocket(websocket_url);
+              wsSignalingClient = socket;
 
-              wsSignalingClient.onopen = async () => {
+              socket.onopen = async () => {
+                if (!signalingActive(socket)) {
+                  return;
+                }
                 await cleanupPeerConnections();
 
                 await setDataInAsyncStorage('wsStatusMessage', '✅ Connected');
@@ -1603,7 +1656,10 @@ let syncTaskEntry = null;
                 }
               };
 
-              wsSignalingClient.onmessage = async event => {
+              socket.onmessage = async event => {
+                if (!signalingActive(socket)) {
+                  return;
+                }
                 try {
                   const data = JSON.parse(event.data);
                   switch (data.type) {
@@ -1648,16 +1704,21 @@ let syncTaskEntry = null;
                 }
               };
 
-              wsSignalingClient.onerror = async event => {
-                await resetLocalClipboardEchoGuards();
+              socket.onerror = async event => {
+                if (!signalingActive(socket)) {
+                  return;
+                }
                 await setDataInAsyncStorage(
                   'wsStatusMessage',
                   '❌ WebSocket Error: ' + JSON.stringify(event, null, 2),
                 );
               };
 
-              wsSignalingClient.onclose = async event => {
-                await resetLocalClipboardEchoGuards();
+              socket.onclose = async event => {
+                if (!signalingActive(socket)) {
+                  return;
+                }
+                wsSignalingClient = null;
                 const reason = event?.reason || 'closed by client';
                 await setDataInAsyncStorage(
                   'wsStatusMessage',
@@ -1676,12 +1737,17 @@ let syncTaskEntry = null;
                   );
                 }
 
-                wsSignalingClient = null;
-                setTimeout(async () => {
-                  if (
-                    wsSignalingClient == null &&
-                    (await getDataFromAsyncStorage('wsIsRunning')) === 'true'
-                  ) {
+                if (signalingStopped || serviceRun.isCancellationRequested()) {
+                  return;
+                }
+                cancelSignalingRetry();
+                signalingRetryTimer = setTimeout(async () => {
+                  signalingRetryTimer = null;
+                  const wanted =
+                    (await getDataFromAsyncStorage('wsIsRunning')) === 'true';
+                  // Recheck after the wait: Stop or a newer run may have
+                  // happened meanwhile.
+                  if (wanted && wsSignalingClient == null) {
                     initializeWebSocketSignalingClient();
                   }
                 }, RECONNECT_WS_TIMER);
@@ -1703,9 +1769,6 @@ let syncTaskEntry = null;
             try {
               if (options.manualResend && !isResendConnected()) { return false; }
               await clearFiles();
-              if (!options.manualResend && await shouldSuppressLocalClipboardEcho(type_, clipContent)) {
-                return;
-              }
 
               outboundMetadata = await getOutboundClipboardMetadata(
                 originalClipContent,
@@ -1737,108 +1800,102 @@ let syncTaskEntry = null;
                     clipContent,
                   );
                 } else if (type_ === 'files') {
-                  const temp = createSafeKeyStore();
-                  const file_paths = clipContent
-                    .split(',')
-                    .filter(item => item.trim() !== '');
-
-                  for (const file_path of file_paths) {
-                    temp[await NativeBridgeModule.getFileName(file_path)] =
-                      await NativeBridgeModule.getFileAsBase64(file_path);
-                  }
-                  clipContent = JSON.stringify(temp);
+                  clipContent = await encodeOutboundFiles(clipContent);
                 }
 
                 // P2P has no application ACKs: its delivery state stays unconfirmed.
                 if (!clipboardDelivery.shouldSuppress(clipContent, type_) || options.manualResend) {
-                  if (localImageEchoGuard.shouldSuppress(type_)) {
+                  await resetSendingFragmentId();
+                  await resetReceivingFragments();
+
+                  const rawPayloadSizeInBytes =
+                    textEncoder.encode(clipContent).length;
+
+                  if (cipher_enabled === 'true') {
+                    //ecrypt
+                    clipContent = await encrypt(clipContent);
+                  }
+
+                  // fragment payload at code-point boundaries
+                  const fragments = splitUtf8Fragments(clipContent, FRAGMENT_SIZE);
+
+                  const metadata = {
+                    id: await generateUuid(),
+                    isFragmented: fragments.length > 1,
+                    index: 0,
+                    totalFragments: fragments.length,
+                    combinedRawPayloadSizeInBytes: rawPayloadSizeInBytes,
+                  };
+
+                  // A recipient counts only if it accepted every fragment.
+                  const recipients = new Set(
+                    Object.values(dataChannels).filter(c => c?.readyState === 'open'),
+                  );
+                  if (options.manualResend && recipients.size === 0) {
+                    throw new Error('No connected peers');
+                  }
+                  sendingFragmentId = metadata.id;
+                  for (let i = 0; i < fragments.length && recipients.size > 0; i++) {
+                    if (sendingFragmentId != metadata.id) {
+                      return;
+                    }
+
+                    const messageJson = JSON.stringify({
+                      payload: fragments[i],
+                      type: type_,
+                      metadata: metadata,
+                    });
+                    metadata.index += 1;
+
+                    for (const channel of recipients) {
+                      try {
+                        if (channel.readyState !== 'open') {
+                          throw new Error('DataChannel closed');
+                        }
+                        channel.send(messageJson);
+                      } catch (error) {
+                        recipients.delete(channel);
+                      }
+                    }
+
+                    // Update stats
+                    if (metadata.isFragmented) {
+                      sendingFragmentStats = `${metadata.index}/${metadata.totalFragments}`;
+                      await p2pStatusMessageChanged();
+                    }
+                  }
+                  await resetSendingFragmentId();
+                  if (recipients.size === 0) {
+                    if (options.manualResend) {
+                      throw new Error('No recipient available');
+                    }
                     await appendActivityEvent({
                       direction: 'outbound',
                       type: type_,
-                      status: 'Ignored',
+                      status: 'Error',
                       content: originalClipContent,
                       metadata: {
                         ...outboundMetadata,
-                        statusDetail: 'Local image echo suppressed',
+                        statusDetail: 'No recipient available',
                       },
                     });
-                  } else {
-                    await resetSendingFragmentId();
-                    await resetReceivingFragments();
-
-                    const rawPayloadSizeInBytes =
-                      textEncoder.encode(clipContent).length;
-
-                    if (cipher_enabled === 'true') {
-                      //ecrypt
-                      clipContent = await encrypt(clipContent);
-                    }
-
-                    // fragment payload
-                    const fragments = await fragmentString(
-                      clipContent,
-                      FRAGMENT_SIZE,
-                    );
-
-                    const metadata = {
-                      id: await generateUuid(),
-                      isFragmented: fragments.length > 1,
-                      index: 0,
-                      totalFragments: fragments.length,
-                      combinedRawPayloadSizeInBytes: rawPayloadSizeInBytes,
-                    };
-
-                    let loopBroken = false;
-                    sendingFragmentId = metadata.id;
-                    for (let i = 0; i < fragments.length; i++) {
-                      if (sendingFragmentId != metadata.id) {
-                        loopBroken = true;
-                        return;
-                      }
-
-                      const fragment = fragments[i];
-
-                      const messageJson = JSON.stringify({
-                        payload: fragment,
-                        type: type_,
-                        metadata: metadata,
-                      });
-                      metadata.index += 1;
-
-                      // send to all open DataChannels
-                      const channels = Object.values(dataChannels).filter(c => c?.readyState === 'open');
-                      if (options.manualResend && channels.length === 0) {
-                        throw new Error('No connected peers');
-                      }
-                      for (const channel of channels) {
-                        channel.send(messageJson);
-                      }
-
-                      // Update stats
-                      if (metadata.isFragmented) {
-                        sendingFragmentStats = `${metadata.index}/${metadata.totalFragments}`;
-                        await p2pStatusMessageChanged();
-                      }
-                    }
-                    if (!loopBroken) {
-                      await resetSendingFragmentId();
-                      await appendActivityEvent({
-                        direction: 'outbound',
-                        type: type_,
-                        status: 'Sent',
-                        content: originalClipContent,
-                        metadata: {
-                          ...outboundMetadata,
-                          statusDetail:
-                            fragments.length +
-                            ' fragment(s), ' +
-                            liveConnectionsCount +
-                            ' peer(s)',
-                        },
-                      });
-                      return true;
-                    }
+                    return false;
                   }
+                  await appendActivityEvent({
+                    direction: 'outbound',
+                    type: type_,
+                    status: 'Sent',
+                    content: originalClipContent,
+                    metadata: {
+                      ...outboundMetadata,
+                      statusDetail:
+                        fragments.length +
+                        ' fragment(s), ' +
+                        recipients.size +
+                        ' peer(s)',
+                    },
+                  });
+                  return true;
                 } else {
                   await appendActivityEvent({
                     direction: 'outbound',
@@ -1853,7 +1910,6 @@ let syncTaskEntry = null;
                 }
               }
             } catch (e) {
-              await resetLocalClipboardEchoGuards();
               if (
                 options.backend === 'shizuku' &&
                 (type_ === 'image' || type_ === 'files')
@@ -1877,6 +1933,8 @@ let syncTaskEntry = null;
             { stopForegroundService = true, updateStatus = true } = {},
           ) => {
             // 1) Stop listening to clipboard events
+            signalingStopped = true;
+            cancelSignalingRetry();
             await stopActiveClipboardCapture();
 
             // 2) Clean up the WebSocket (signaling client)
@@ -1931,6 +1989,23 @@ let syncTaskEntry = null;
             }
           };
 
+          const reportIncompleteTransfer = async (statusDetail, type_ = 'text') => {
+            p2pMsg = 'Failed to receive: ' + statusDetail;
+            await p2pStatusMessageChanged();
+            await appendActivityEvent({
+              direction: 'inbound',
+              type: type_,
+              status: 'Error',
+              metadata: { statusDetail },
+            });
+          };
+          expireP2PFragments = async () => {
+            if (receivingFragments.expire()) {
+              receivingFragmentStats = null;
+              await reportIncompleteTransfer('Incomplete clipboard transfer expired');
+            }
+          };
+
           // receive clipboard content P2P
           const onDataChannelMessage = async messageJson => {
             try {
@@ -1973,50 +2048,34 @@ let syncTaskEntry = null;
 
               // Fragmented message handling
               if (metadata != null && metadata.isFragmented) {
-                receivingFragmentStats = `${metadata.index + 1}/${
-                  metadata.totalFragments
-                }`;
-                await p2pStatusMessageChanged();
-
-                if (metadata.id in receivingFragments) {
-                  receivingFragments[metadata.id][metadata.index] = cb;
-
-                  // If this is the last fragment, try to combine
-                  if (metadata.index === metadata.totalFragments - 1) {
-                    // Check if all fragments are present (none is empty)
-                    if (
-                      receivingFragments[metadata.id].every(frag => frag !== '')
-                    ) {
-                      // Join them all together into one payload
-                      cb = receivingFragments[metadata.id].join('');
-                    } else {
-                      // Missing fragment(s): error out
-                      await resetReceivingFragments();
-                      p2pMsg =
-                        'Failed to receive: One or more fragments are missing or the clipboard changed before completion.';
-                      await p2pStatusMessageChanged();
-                      await appendActivityEvent({
-                        direction: 'inbound',
-                        type: type_,
-                        status: 'Error',
-                        metadata: {
-                          statusDetail: 'Missing clipboard fragment',
-                        },
-                      });
-                      return;
-                    }
-                  } else {
-                    // Not the last fragment, so we don't proceed further
-                    return;
-                  }
-                } else {
-                  await resetReceivingFragments();
-                  receivingFragments[metadata.id] = Array(
-                    metadata.totalFragments,
-                  ).fill('');
-                  receivingFragments[metadata.id][metadata.index] = cb;
+                const result = receivingFragments.add(metadata, cb);
+                if (result.expired) {
+                  await reportIncompleteTransfer('Incomplete clipboard transfer expired');
+                }
+                if (result.status === 'pending') {
+                  receivingFragmentStats = `${result.received}/${result.total}`;
+                  await p2pStatusMessageChanged();
                   return;
                 }
+                if (result.status !== 'complete') {
+                  await resetReceivingFragments();
+                  await reportIncompleteTransfer(
+                    result.status === 'overflow'
+                      ? 'Clipboard transfer exceeds the receive limit'
+                      : 'Invalid clipboard fragment',
+                    type_,
+                  );
+                  return;
+                }
+                cb = result.payload;
+              } else if (
+                Buffer.byteLength(cb, 'utf8') > receivingFragments.maxBytes()
+              ) {
+                await reportIncompleteTransfer(
+                  'Clipboard transfer exceeds the receive limit',
+                  type_,
+                );
+                return;
               }
 
               await clearFiles();
@@ -2054,38 +2113,8 @@ let syncTaskEntry = null;
               });
 
               await resetReceivingFragments();
-              // validate clipboard size
-              if (await validateClipboardSize(cb, type_, 'Inbound')) {
-                // set clipboard content
-                if (type_ === 'text') {
-                  await setLocalClipboardEchoSuppression(type_, hcb);
-                  await NativeBridgeModule.copyTextToClipboard(cb);
-                } else if (type_ === 'image') {
-                  await setLocalClipboardEchoSuppression(type_, hcb);
-                  localImageEchoGuard.arm();
-                  await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
-                    cb,
-                  );
-                } else if (type_ === 'files') {
-                  await showFilesDownloadNotification('📥 Download File(s)');
-
-                  files_in_memory = cb;
-                  await setDataInAsyncStorage(
-                    'filesAvailableToDownload',
-                    'true',
-                  );
-                }
-                await appendActivityEvent({
-                  direction: 'inbound',
-                  type: type_,
-                  status: 'Applied',
-                  content: cb,
-                  metadata: inboundMetadata,
-                  operationKey,
-                });
-              }
+              await applyInboundClipboard(cb, type_, inboundMetadata, operationKey);
             } catch (e) {
-              await resetLocalClipboardEchoGuards();
               p2pMsg = '❌ P2P Inbound Error: ' + e;
               await p2pStatusMessageChanged();
               await appendActivityError('inbound', 'text', e);
@@ -2437,6 +2466,10 @@ let syncTaskEntry = null;
           isConnected: () => !serviceRun.isCancellationRequested() && isResendConnected(),
         });
         await startAutomaticClipboardCapture();
+        // Listeners are attached and sendClipBoard exists: take the shares
+        // queued natively before this run was ready.
+        sharesReady = true;
+        takePendingShares();
 
         // terminate service when wsIsRunning is false
         const stopServices = async options => {
@@ -2636,6 +2669,11 @@ let syncTaskEntry = null;
                 );
               }
             }
+
+            if (heldShares.length > 0) {
+              await processHeldShares();
+            }
+            await expireP2PFragments?.();
 
             if (isP2PStatusMsgChanged) {
               isP2PStatusMsgChanged = false;

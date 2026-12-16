@@ -1,4 +1,8 @@
-export const CLIPBOARD_ECHO_SUPPRESSION_MS = 5000;
+// Echo suppression keys used by earlier versions (a 5 s type/hash window).
+// They are only cleared now: a time window dropped unrelated images and fresh
+// external copies of the same text. Local writes are identified instead by the
+// native write-origin marker (text and images) and, for images, by the app's
+// own clipboard cache URI below.
 export const CLIPBOARD_ECHO_SUPPRESSION_TYPE_KEY =
   'clipboardEchoSuppressionType';
 export const CLIPBOARD_ECHO_SUPPRESSION_HASH_KEY =
@@ -6,82 +10,16 @@ export const CLIPBOARD_ECHO_SUPPRESSION_HASH_KEY =
 export const CLIPBOARD_ECHO_SUPPRESSION_UNTIL_KEY =
   'clipboardEchoSuppressionUntil';
 
-export const setClipboardEchoSuppression = async ({
-  setValue,
-  type,
-  contentHash = '',
-  now = Date.now(),
-}) => {
-  await setValue(CLIPBOARD_ECHO_SUPPRESSION_TYPE_KEY, type);
-  await setValue(CLIPBOARD_ECHO_SUPPRESSION_HASH_KEY, contentHash);
-  await setValue(
-    CLIPBOARD_ECHO_SUPPRESSION_UNTIL_KEY,
-    String(now + CLIPBOARD_ECHO_SUPPRESSION_MS),
-  );
-};
-
 export const clearClipboardEchoSuppression = async ({ setValue }) => {
   await setValue(CLIPBOARD_ECHO_SUPPRESSION_TYPE_KEY, '');
   await setValue(CLIPBOARD_ECHO_SUPPRESSION_HASH_KEY, '');
   await setValue(CLIPBOARD_ECHO_SUPPRESSION_UNTIL_KEY, '');
 };
 
-export const createLocalImageEchoGuard = ({
-  now = Date.now,
-  timeoutMs = CLIPBOARD_ECHO_SUPPRESSION_MS,
-} = {}) => {
-  let suppressImageUntil = 0;
+// NativeBridgeModule.copyBase64ImageToClipboardUsingCache writes inbound images
+// as content://<applicationId>.fileprovider/<cache>/clipboard_image_<ms>.png.
+const LOCAL_CLIPBOARD_IMAGE_URI =
+  /^content:\/\/com\.darkaxt\.clipcascade[\w.]*\.fileprovider\/[^?#]*\/clipboard_image_\d+\.png$/;
 
-  return {
-    arm() {
-      suppressImageUntil = now() + timeoutMs;
-    },
-    clear() {
-      suppressImageUntil = 0;
-    },
-    shouldSuppress(type) {
-      if (type !== 'image') {
-        return false;
-      }
-
-      if (!suppressImageUntil || now() > suppressImageUntil) {
-        suppressImageUntil = 0;
-        return false;
-      }
-
-      suppressImageUntil = 0;
-      return true;
-    },
-  };
-};
-
-export const shouldSuppressClipboardEcho = async ({
-  getValue,
-  hashCB,
-  type,
-  content,
-  now = Date.now(),
-}) => {
-  const suppressionUntil = Number(
-    await getValue(CLIPBOARD_ECHO_SUPPRESSION_UNTIL_KEY),
-  );
-  if (!suppressionUntil || now > suppressionUntil) {
-    return false;
-  }
-
-  const suppressionType = await getValue(CLIPBOARD_ECHO_SUPPRESSION_TYPE_KEY);
-  if (suppressionType !== type) {
-    return false;
-  }
-
-  if (type === 'image') {
-    return true;
-  }
-
-  if (type === 'text') {
-    const suppressionHash = await getValue(CLIPBOARD_ECHO_SUPPRESSION_HASH_KEY);
-    return suppressionHash === (await hashCB(content));
-  }
-
-  return false;
-};
+export const isLocalClipboardImageUri = content =>
+  typeof content === 'string' && LOCAL_CLIPBOARD_IMAGE_URI.test(content);

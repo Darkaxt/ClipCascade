@@ -83,6 +83,32 @@ class FakeClient:
 
 
 class STOMPManagerSessionTests(unittest.TestCase):
+    def test_same_basename_files_survive_send_and_existing_download_is_preserved(self):
+        import io
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from gui.tray import TaskbarPanel
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            sources = [root / folder / 'name.txt' for folder in ('a', 'b')]
+            for path, data in zip(sources, (b'first', b'second')):
+                path.parent.mkdir()
+                path.write_bytes(data)
+            encoded = ClipboardManager.convert_files_to_base64(sources)
+            self.assertEqual(list(json.loads(encoded)), ['name.txt', 'name (1).txt'])
+            target = root / 'downloads'
+            target.mkdir()
+            (target / 'name.txt').write_bytes(b'existing')
+            for name, file_obj in ClipboardManager.convert_base64_to_files(encoded).items():
+                TaskbarPanel._save_download(target, name, file_obj)
+            self.assertEqual((target / 'name.txt').read_bytes(), b'existing')
+            self.assertCountEqual([p.read_bytes() for p in target.iterdir()], [b'existing', b'first', b'second'])
+            for name in ('../outside.txt', '..\\outside.txt', 'name.txt:stream', 'NUL.txt'):
+                with self.assertRaises(ValueError):
+                    TaskbarPanel._save_download(target, name, io.BytesIO(b'invalid'))
+
     def test_text_transport_rows_retain_private_replay_payload(self):
         activity_log = ActivityLog()
         holder = types.SimpleNamespace(activity_log=activity_log)
@@ -161,6 +187,45 @@ class STOMPManagerSessionTests(unittest.TestCase):
         self.assertEqual("Websocket connected", second_message)
         self.assertFalse(manager.disconnected)
         self.assertFalse(FakeClient.instances[-1].disconnect_called)
+
+    def test_first_encrypted_delivery_during_subscribe_is_applied(self):
+        import json
+        from unittest.mock import Mock
+        from utils.cipher_manager import CipherManager
+        from core.constants import SUBSCRIPTION_DESTINATION
+
+        config = Config()
+        config.data['hashed_password'] = b'k' * 32
+        manager = STOMPManager(config)
+        manager.clipboard_manager.base64_to_clipboard = Mock(return_value=True)
+        encoded = CipherManager.encode_to_json_string(**manager.cipher_manager.encrypt('first encrypted text'))
+        frame = types.SimpleNamespace(body=json.dumps({'payload': encoded, 'type': 'text',
+            'metadata': {'sourceSessionId': 'peer', 'deliveryId': 'first'}}))
+        client = Mock(connected=True)
+        client.connect.side_effect = lambda **kwargs: kwargs['connectCallback'](None)
+        def subscribe(destination, callback=None, headers=None):
+            if destination == SUBSCRIPTION_DESTINATION:
+                callback(frame)
+        client.subscribe.side_effect = subscribe
+        with (patch('stomp_ws.stomp_manager.Client', return_value=client),
+              patch.object(manager, '_validate_saved_session_before_connect', return_value=(True, '')),
+              patch.object(manager.clipboard_manager, 'on_copy')):
+            self.assertTrue(manager.connect()[0])
+        self.assertEqual(manager.clipboard_manager.base64_to_clipboard.call_args.kwargs['base64_string'],
+                         'first encrypted text')
+
+    def test_manual_reconnect_replaces_a_client_still_marked_connected(self):
+        FakeClient.instances = []
+        manager = STOMPManager(Config(), is_login_phase=False)
+        with (patch('stomp_ws.stomp_manager.Client', FakeClient),
+              patch.object(manager, '_validate_saved_session_before_connect', return_value=(True, '')),
+              patch.object(manager.clipboard_manager, 'on_copy')):
+            self.assertTrue(manager.connect()[0])
+            old = manager.client
+            manager.manual_reconnect()
+        self.assertTrue(old.disconnect_called)
+        self.assertIsNot(old, manager.client)
+        self.assertTrue(manager.is_connected)
 
     def test_connect_uses_api_key_headers_for_websocket_and_stomp_connect(self):
         FakeClient.instances = []

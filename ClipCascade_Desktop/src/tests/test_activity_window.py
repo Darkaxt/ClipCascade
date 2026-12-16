@@ -28,6 +28,28 @@ class ActivityWindowTests(unittest.TestCase):
                 window.close()
             root.destroy()
 
+    def test_secondary_redraw_releases_tooltips_and_keeps_one_body_binding(self):
+        root = tk.Tk()
+        root.withdraw()
+        window = ActivityWindow(ActivityLog(), root, on_reconnect=Mock(), on_account=Mock(), on_logs=Mock())
+        window.withdraw()
+        try:
+            binding = window.secondary_body.bind('<MouseWheel>')
+            self.assertEqual(binding.count('if {'), 1)
+            persistent = tuple(window._tooltips)
+            for _ in range(3):
+                window._show_view('Health')
+                old = tuple(window._secondary_tooltips)
+                self.assertEqual(len(old), 2)
+                window._show_view('Settings')
+                self.assertEqual(len(window._secondary_tooltips), 2)
+                self.assertTrue(all(not tooltip.widget.winfo_exists() for tooltip in old))
+                self.assertEqual(tuple(window._tooltips), persistent)
+                self.assertEqual(window.secondary_body.bind('<MouseWheel>'), binding)
+        finally:
+            window.close()
+            root.destroy()
+
     def test_failed_build_destroys_the_partial_window(self):
         root = tk.Tk()
         root.withdraw()
