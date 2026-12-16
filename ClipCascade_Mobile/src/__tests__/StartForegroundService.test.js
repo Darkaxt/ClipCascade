@@ -682,15 +682,16 @@ describe('StartForegroundService notification contract', () => {
       title: 'Share not sent: ClipCascade was not ready',
     }));
 
-    // The old payload event and the queue never deliver the same share twice.
-    await mockNativeEventListeners.SHARED_TEXT({ text: 'both paths' });
-    bridge.takePendingShares.mockResolvedValueOnce([
-      { event: 'SHARED_TEXT', key: 'text', value: 'both paths', receivedAt: Date.now() },
-    ]);
-    await mockNativeEventListeners.SHARED_PENDING();
-    await waitFor(() => bridge.takePendingShares.mock.calls.length === 3);
-    await flush(200);
-    expect(clipSends(client).map(m => m.payload)).toEqual(['cold share', 'both paths']);
+    // Sharing the same content again on purpose sends it again.
+    for (let i = 0; i < 2; i++) {
+      bridge.takePendingShares.mockResolvedValueOnce([
+        { event: 'SHARED_TEXT', key: 'text', value: 'again', receivedAt: Date.now() },
+      ]);
+      await mockNativeEventListeners.SHARED_PENDING();
+      await waitFor(() => clipSends(client).length === 2 + i);
+    }
+    expect(DeviceEventEmitter.addListener).not.toHaveBeenCalledWith('SHARED_TEXT', expect.any(Function));
+    expect(clipSends(client).map(m => m.payload)).toEqual(['cold share', 'again', 'again']);
     await stopRun(run);
   });
 
@@ -719,6 +720,33 @@ describe('StartForegroundService notification contract', () => {
     await waitFor(() => clipSends(client).length === 1);
     expect(clipSends(client).map(m => m.type)).toEqual(['files']);
     await stopRun(run);
+  });
+
+  test('a share taken but not sent when the run ends is reported, not dropped', async () => {
+    const bridge = mockNativeModules.NativeBridgeModule;
+    bridge.takePendingShares.mockResolvedValueOnce([
+      { event: 'SHARED_TEXT', key: 'text', value: 'unsent', receivedAt: Date.now() },
+    ]);
+    Client.mockImplementationOnce(function StompClient(config) {
+      this.config = config;
+      this.connected = false;
+      this.publish = jest.fn();
+      this.subscribe = jest.fn();
+      this.activate = jest.fn();
+      this.deactivate = jest.fn(async () => { this.connected = false; });
+    });
+    const run = runTask({ id: 'unsent-share' });
+    await waitFor(() => bridge.takePendingShares.mock.calls.length === 1);
+    await flush(200);
+    expect(notifee.displayNotification).not.toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Share not sent: ClipCascade was not ready',
+    }));
+    await stopRun(run);
+    expect(notifee.displayNotification).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Share not sent: ClipCascade was not ready',
+    }));
+    expect(statuses().some(e => e.status === 'Error'
+      && e.metadata?.statusDetail === 'Share not sent: ClipCascade was not ready')).toBe(true);
   });
 
   test('inbound writes do not suppress new external copies; own image cache URI is an echo', async () => {

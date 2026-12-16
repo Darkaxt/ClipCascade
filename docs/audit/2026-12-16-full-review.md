@@ -83,8 +83,21 @@ fixed in 3.2.0.43 (audit base `79a7e42f3e20652bfa4dcf588419e23299258cae`).
 
 ## Checks for 3.2.0.43
 
-- Mobile Jest: 29 suites, 144 tests passed (pipeline gate).
-- Desktop unittest: 130 tests passed (pipeline gate).
+- Mobile Jest: 29 suites, 145 tests passed (pipeline gate), after audit round 1.
+- Desktop unittest: 132 tests passed (pipeline gate), after audit round 1.
 - Android `:app:testReleaseUnitTest :app:lintRelease :app:assembleRelease`: BUILD SUCCESSFUL through the Gradle gate (ticket `842786fc`, attempt 2; 3 classes, 4 tests, 0 failures).
 - Release verification script passed: versions, hashes, Android signer, 40 native libraries unchanged from 3.2.0.42, packaged retry guard, Windows source modules, 52 control assets.
 - Not run: on-device checks on the Fold7 (not on ADB) and a live Android-Windows P2P round trip; fragment compatibility is covered by tests that use the other client's format.
+
+### Audit of 3.2.0.43 (Fable, request `clipcascade-1797452905332`)
+
+Round 1: BLOCK at `6b8545b` (R3 not met).
+
+| ID (issue) | Severity (ruled) | Finding | Status |
+|---|---|---|---|
+| A1 (#32) | should, blocks R3 | Windows refused fragments over 15360 bytes, which 3.2.0.42 Android sends for non-ASCII text | Fixed: no per-fragment upper bound; the total budget bounds the buffer |
+| A2 (#33) | should | Windows reassembly cap fixed at 64 MiB, refusals silent | Fixed: budget from the configured limit (limit x 2 + 64 KiB, at most 256 MiB, as on Android); one log line and Error row per refused or expired transfer |
+| A3 (#34) | maintenance | Dead SHARED_TEXT/IMAGE/FILES listeners and 5 s de-duplication | Fixed: removed |
+| A4 | nit | Poll loop awaited share sends; a notification error failed the run | Fixed: not awaited; reporting never throws |
+| A5 | nit | Shares taken but unsent when the run ended were dropped silently | Fixed: reported (notification and Error row) when the run ends |
+| A6 | nit | Windows sends no applied ACK for received files | Declined: both clients treat a file offer as Available, not applied (Android `applyInboundClipboard` returns false for files too); an ACK means the clipboard was written |

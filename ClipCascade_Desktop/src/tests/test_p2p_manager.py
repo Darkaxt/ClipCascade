@@ -103,7 +103,7 @@ class P2PManagerSessionTests(unittest.TestCase):
         receive(-1)
         receive(0, MAX_FRAGMENT_COUNT + 1)
         self.assertFalse(manager.receiving_fragments)
-        with patch('p2p.p2p_manager.MAX_FRAGMENT_BUFFER_BYTES', 5):
+        with patch('p2p.p2p_manager.P2P_RECEIVE_HARD_CAP_BYTES', 5):
             receive(0)
             receive(1)
         self.assertFalse(manager.receiving_fragments)
@@ -113,6 +113,35 @@ class P2PManagerSessionTests(unittest.TestCase):
             manager.loop.run_until_complete(asyncio.sleep(0))
         self.assertFalse(manager.receiving_fragments)
         manager.clipboard_manager.base64_to_clipboard.assert_not_called()
+        details = [row.detail for row in manager.activity_log.snapshot()]
+        self.assertIn('Clipboard transfer exceeds the size limit', details)
+        self.assertIn('Incomplete clipboard transfer expired', details)
+
+    def test_fragment_budget_follows_the_configured_limit(self):
+        from p2p.p2p_manager import P2P_RECEIVE_HARD_CAP_BYTES
+        manager = self.make_manager()
+        manager.config.data['max_clipboard_size_local_limit_bytes'] = None
+        self.assertEqual(manager._fragment_budget_bytes(), P2P_RECEIVE_HARD_CAP_BYTES)
+        manager.config.data['max_clipboard_size_local_limit_bytes'] = 1000
+        self.assertEqual(manager._fragment_budget_bytes(), 1000 * 2 + 65536)
+        manager.config.data['max_clipboard_size_local_limit_bytes'] = 10 ** 12
+        self.assertEqual(manager._fragment_budget_bytes(), P2P_RECEIVE_HARD_CAP_BYTES)
+
+    def test_oversized_fragments_from_older_android_senders_assemble(self):
+        # 3.2.0.42 Android cut multibyte characters at the boundary into U+FFFD,
+        # giving fragments a few bytes over FRAGMENT_SIZE.
+        from p2p.p2p_manager import FRAGMENT_SIZE
+        manager = self.make_manager()
+        first = 'a' * (FRAGMENT_SIZE - 1) + '�'
+        second = '�' + 'tail'
+        self.assertGreater(len(first.encode('utf-8')), FRAGMENT_SIZE)
+        for index, chunk in enumerate((first, second)):
+            manager._receive(json.dumps({'type': 'text', 'payload': chunk, 'metadata': {
+                'id': 'android-042', 'isFragmented': True, 'index': index,
+                'totalFragments': 2, 'combinedRawPayloadSizeInBytes': 1,
+            }}))
+        manager.clipboard_manager.base64_to_clipboard.assert_called_once_with(
+            base64_string=first + second, type_='text')
 
     def test_no_recipient_or_closed_channel_is_not_sent(self):
         manager = self.make_manager()

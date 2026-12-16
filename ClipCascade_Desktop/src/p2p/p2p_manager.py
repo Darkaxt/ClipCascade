@@ -31,8 +31,11 @@ if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
 else:
     from gui.tray import TaskbarPanel
 
-MAX_FRAGMENT_BUFFER_BYTES = 64 * 1024 * 1024
-MAX_FRAGMENT_COUNT = (MAX_FRAGMENT_BUFFER_BYTES + FRAGMENT_SIZE - 4) // (FRAGMENT_SIZE - 3)
+# Inbound fragment budget: derived from the clipboard size limit as on Android
+# (wire text is larger than the raw clipboard: base64, encryption), never above
+# this ceiling.
+P2P_RECEIVE_HARD_CAP_BYTES = 256 * 1024 * 1024
+MAX_FRAGMENT_COUNT = (P2P_RECEIVE_HARD_CAP_BYTES + FRAGMENT_SIZE - 4) // (FRAGMENT_SIZE - 3)
 FRAGMENT_EXPIRY_SECONDS = 60
 
 
@@ -69,6 +72,8 @@ class P2PManager(WSInterface):
         self._fragment_transfer = None
         self._fragment_bytes = 0
         self._fragment_expiry = None
+        self._refused_transfer = None
+        self._dropped_transfer_id = None
         self.sending_fragment_stats: str = None
         self.receiving_fragment_stats: str = None
 
@@ -890,26 +895,56 @@ class P2PManager(WSInterface):
             self._fragment_expiry = None
         self.receiving_fragment_stats = None
 
+    def _fragment_budget_bytes(self) -> int:
+        limit = self.config.data.get('max_clipboard_size_local_limit_bytes')
+        if type(limit) is int and limit >= 0:
+            return min(P2P_RECEIVE_HARD_CAP_BYTES, limit * 2 + 65536)
+        return P2P_RECEIVE_HARD_CAP_BYTES
+
+    def _refuse_transfer(self, transfer_id, payload_type, detail):
+        # One log line and one Activity row per refused transfer and reason.
+        if transfer_id is not None and (transfer_id, detail) == self._refused_transfer:
+            return
+        self._refused_transfer = (transfer_id, detail)
+        logging.warning(f'P2P transfer refused: {detail}')
+        self.append_activity('Remote', payload_type or 'text', 'Error', '', detail)
+
+    def _expire_fragments(self):
+        transfer = self._fragment_transfer
+        self.reset_receiving_fragments()
+        if transfer is not None:
+            self._refuse_transfer(transfer[1], transfer[3], 'Incomplete clipboard transfer expired')
+
     def _accept_fragment(self, source, metadata, payload_type, payload):
         transfer_id = metadata.get('id')
         count, index = metadata.get('totalFragments'), metadata.get('index')
+        # No per-fragment upper bound: 3.2.0.42 Android senders can exceed
+        # FRAGMENT_SIZE when a character is cut at the boundary. The total
+        # budget below bounds what is buffered.
         size = len(payload.encode('utf-8'))
         if (not isinstance(transfer_id, str) or not 1 <= len(transfer_id) <= 128
                 or type(count) is not int or not 2 <= count <= MAX_FRAGMENT_COUNT
                 or type(index) is not int or not 0 <= index < count
-                or not 0 < size <= FRAGMENT_SIZE):
+                or size <= 0):
+            self._refuse_transfer(transfer_id if isinstance(transfer_id, str) else None,
+                                  payload_type, 'Invalid clipboard fragment refused')
             return None
+        if transfer_id == self._dropped_transfer_id and index != 0:
+            return None  # the rest of a transfer dropped for its size
         transfer = (source, transfer_id, count, payload_type, metadata['combinedRawPayloadSizeInBytes'])
         if self._fragment_transfer != transfer:
             if self._fragment_transfer is not None and index != 0:
                 return None
             self.reset_receiving_fragments()
             self._fragment_transfer = transfer
-            self._fragment_expiry = self.loop.call_later(FRAGMENT_EXPIRY_SECONDS, self.reset_receiving_fragments)
+            self._fragment_expiry = self.loop.call_later(FRAGMENT_EXPIRY_SECONDS, self._expire_fragments)
         if index in self.receiving_fragments:
             return None
-        if self._fragment_bytes + size > MAX_FRAGMENT_BUFFER_BYTES:
+        if self._fragment_bytes + size > self._fragment_budget_bytes():
             self.reset_receiving_fragments()
+            self._dropped_transfer_id = transfer_id
+            self._refuse_transfer(transfer_id, payload_type,
+                                  'Clipboard transfer exceeds the size limit')
             return None
         self.receiving_fragments[index] = payload
         self._fragment_bytes += size
