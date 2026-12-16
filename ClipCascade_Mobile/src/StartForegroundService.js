@@ -64,6 +64,7 @@ import {
 import { buildStompConnectHeaders, buildWebSocketOptions } from './AuthConfig';
 import { createForegroundServiceLifecycle } from './ForegroundServiceLifecycle';
 import { createStompTransportConfig } from './StompTransportConfig';
+import { restartStompClient } from './StompRestart';
 import {
   ACTIVE_STOMP_HEARTBEAT_MS,
   isStompScreenIdle,
@@ -76,10 +77,6 @@ import { attachClientHealth, reportClipboardDetected } from './ClientHealth';
 import { getInstalledAppVersion } from './AppVersion';
 import { registerClipboardResender, notifyClipboardResendState } from './ClipboardResend';
 
-const FOREGROUND_NOTIFICATION_CHANNEL_ID = 'ClipCascade_Foreground_Service';
-const FOREGROUND_NOTIFICATION_ID =
-  'ClipCascade_Foreground_Service_Notification_Id';
-const FOREGROUND_NOTIFICATION_CHECK_INTERVAL_MS = 60000;
 const STOMP_RECOVERY_CHECK_INTERVAL_MS = 60000;
 const foregroundServiceLifecycle = createForegroundServiceLifecycle();
 
@@ -107,63 +104,19 @@ function warnServiceLifecycle(message, details = undefined) {
   }
 }
 
-async function createForegroundNotificationChannel() {
-  return notifee.createChannel({
-    id: FOREGROUND_NOTIFICATION_CHANNEL_ID,
-    name: 'ClipCascade Monitor',
-    importance: AndroidImportance.DEFAULT,
-    sound: '',
-  });
-}
-
-async function displayForegroundServiceNotification(data = undefined) {
-  const channelId = await createForegroundNotificationChannel();
-
-  await notifee.displayNotification({
-    id: FOREGROUND_NOTIFICATION_ID,
-    title: 'ClipCascade',
-    body: 'Monitoring clipboard sync',
-    ...(data ? { data } : {}),
-    android: {
-      channelId,
-      asForegroundService: true,
-      smallIcon: 'ic_small_icon',
-      color: 'gray',
-      ongoing: true,
-      pressAction: {
-        id: 'default',
-        launchActivity: 'default',
-      },
-    },
-  });
-}
-
-async function foregroundNotificationIsDisplayed() {
-  if (typeof notifee.getDisplayedNotifications !== 'function') {
-    return true;
-  }
-
-  const notifications = await notifee.getDisplayedNotifications();
-  return notifications.some(
-    item =>
-      item?.id === FOREGROUND_NOTIFICATION_ID ||
-      item?.notification?.id === FOREGROUND_NOTIFICATION_ID,
-  );
-}
-
-async function recoverForegroundNotificationIfMissing() {
+// Stop the native sync service (and with it the foreground notification).
+function stopNativeSyncService() {
   try {
-    if (await foregroundNotificationIsDisplayed()) {
-      return;
-    }
-    warnServiceLifecycle('foreground notification missing; reposting');
-    await displayForegroundServiceNotification();
+    NativeModules.NativeBridgeModule?.stopSyncService?.();
   } catch (error) {
-    warnServiceLifecycle('failed to verify foreground notification', error);
+    warnServiceLifecycle('failed to stop native sync service', error);
   }
 }
 
-module.exports = async (inputData = null) => {
+// The runner is registered when this module loads, so a cold start by the
+// native service (START_STICKY after the process was killed) finds it.
+let syncTaskEntry = null;
+{
   // Constants
   const SUBSCRIPTION_DESTINATION = '/user/queue/cliptext';
   const SEND_DESTINATION = '/app/cliptext';
@@ -174,12 +127,16 @@ module.exports = async (inputData = null) => {
 
   // forground service
   foregroundServiceLifecycle.register(
-    callback => notifee.registerForegroundService(callback),
-    async (notification, serviceRun) => {
+    callback => {
+      syncTaskEntry = callback;
+    },
+    async (taskData, serviceRun) => {
       let releaseResender;
+      let cleanupTransport = null;
+      let failed = false;
       try {
         logServiceLifecycle('foreground callback started', {
-          notificationId: notification?.id,
+          launchReason: taskData?.launchReason,
         });
         const { NativeBridgeModule, ClipboardListener, ShizukuClipboard } =
           NativeModules;
@@ -187,6 +144,12 @@ module.exports = async (inputData = null) => {
           NativeBridgeModule.setServiceHealthPhase?.(phase);
         };
         healthPhase('initializing');
+        await setDataInAsyncStorage('foreground_service_stopped_running', 'false');
+        try {
+          NativeBridgeModule.clearInactiveServiceNotification?.();
+        } catch (error) {
+          warnServiceLifecycle('failed to clear inactive service notification', error);
+        }
         const textEncoder = new TextEncoder();
         const textDecoder = new TextDecoder();
         clearClipboardEvents();
@@ -219,7 +182,6 @@ module.exports = async (inputData = null) => {
         let screenOffSince = null;
         let stompScreenIdle = false;
         let stompWokeAt = null;
-        let stompWakeRecovery = false;
         let stompRecoveryIntervalMs = STOMP_RECOVERY_CHECK_INTERVAL_MS;
         let intentionalStompReconnect = false;
         let wsSignalingClient = null;
@@ -230,8 +192,6 @@ module.exports = async (inputData = null) => {
         let isResendConnected = () => false;
         let getP2PStatusMessage = null;
         let isP2PStatusMsgChanged = false;
-        let nextForegroundNotificationCheckAt =
-          Date.now() + FOREGROUND_NOTIFICATION_CHECK_INTERVAL_MS;
 
         // get data from async storage
         const initialSettings = await getMultipleDataFromAsyncStorage([
@@ -680,7 +640,7 @@ module.exports = async (inputData = null) => {
         let activeClipboardBackend = 'legacy';
         let pausedShizukuStatus = null;
         let shizukuBootGraceChecksRemaining =
-          notification?.data?.launchReason === 'BOOT_COMPLETED'
+          taskData?.launchReason === 'BOOT_COMPLETED'
             ? SHIZUKU_BOOT_GRACE_HEALTH_CHECKS
             : 0;
 
@@ -1401,6 +1361,8 @@ module.exports = async (inputData = null) => {
           };
 
           // stop events and connection P2S
+          cleanupTransport = () =>
+            stopServicesP2S({ stopForegroundService: false, updateStatus: false });
           stopServicesP2S = async (
             { stopForegroundService = true, updateStatus = true } = {},
           ) => {
@@ -1434,7 +1396,7 @@ module.exports = async (inputData = null) => {
             }
             cleanupClipboardListeners();
             if (stopForegroundService) {
-              await notifee.stopForegroundService();
+              stopNativeSyncService();
             }
           };
         } else if (server_mode === 'P2P') {
@@ -1878,6 +1840,8 @@ module.exports = async (inputData = null) => {
           };
 
           // stop events and connection P2P
+          cleanupTransport = () =>
+            stopServicesP2P({ stopForegroundService: false, updateStatus: false });
           stopServicesP2P = async (
             { stopForegroundService = true, updateStatus = true } = {},
           ) => {
@@ -1914,7 +1878,7 @@ module.exports = async (inputData = null) => {
             }
             cleanupClipboardListeners();
             if (stopForegroundService) {
-              await notifee.stopForegroundService();
+              stopNativeSyncService();
             }
           };
 
@@ -2564,58 +2528,63 @@ module.exports = async (inputData = null) => {
               const now = Date.now();
               const interactive = NativeBridgeModule.isInteractive?.() !== false;
               screenOffSince = trackScreenOffSince({ interactive, screenOffSince, now });
+              const wasIdle = stompScreenIdle;
+              stompScreenIdle = isStompScreenIdle({ interactive, screenOffSince, now });
+              const retry = stompRetryPolicy({ idle: stompScreenIdle });
+              stompRecoveryIntervalMs = retry.recoveryIntervalMs;
               const nextHeartbeat = nextStompHeartbeat({
                 interactive,
                 screenOffSince,
                 now,
                 current: stompHeartbeatMs,
               });
-              if (nextHeartbeat != null) {
-                stompHeartbeatMs = nextHeartbeat;
-                stompClient.heartbeatIncoming = nextHeartbeat;
-                logServiceLifecycle('STOMP heartbeat renegotiating', {
-                  heartbeatIncoming: nextHeartbeat,
-                  interactive,
-                });
-                // Heartbeats are fixed per CONNECT, so reconnect to apply.
-                if (stompClient.connected) {
-                  intentionalStompReconnect = true;
-                  try {
-                    await stompClient.deactivate();
-                    stompClient.activate();
-                  } catch (error) {
-                    intentionalStompReconnect = false;
-                    warnServiceLifecycle('STOMP heartbeat renegotiation failed', error);
-                  }
+              if (nextHeartbeat != null || wasIdle !== stompScreenIdle) {
+                if (nextHeartbeat != null) {
+                  stompHeartbeatMs = nextHeartbeat;
                 }
-              }
-
-              const wasIdle = stompScreenIdle;
-              stompScreenIdle = isStompScreenIdle({ interactive, screenOffSince, now });
-              const retry = stompRetryPolicy({ idle: stompScreenIdle });
-              stompClient.reconnectDelay = retry.reconnectDelay;
-              stompRecoveryIntervalMs = retry.recoveryIntervalMs;
-              if (wasIdle && !stompScreenIdle) {
-                stompWokeAt = now;
-                // A retry scheduled while idle may be minutes away: reconnect now.
-                stompWakeRecovery = !stompClient.connected;
+                if (wasIdle && !stompScreenIdle) {
+                  stompWokeAt = now;
+                }
+                // Heartbeat and retry delay only apply through a new
+                // activation; one forced restart covers connected,
+                // connecting and backing-off clients alike, and on wake it
+                // replaces a retry that may still be minutes away.
+                logServiceLifecycle('STOMP restarting with new screen-state settings', {
+                  heartbeatIncoming: stompHeartbeatMs,
+                  reconnectDelay: retry.reconnectDelay,
+                  idle: stompScreenIdle,
+                });
+                intentionalStompReconnect = stompClient.connected;
+                healthPhase('restarting_stomp');
+                try {
+                  const outcome = await restartStompClient(stompClient, {
+                    heartbeatIncoming: stompHeartbeatMs,
+                    reconnectDelay: retry.reconnectDelay,
+                    isCancelled: () => serviceRun.isCancellationRequested(),
+                  });
+                  if (outcome === 'timeout') {
+                    warnServiceLifecycle('STOMP restart deactivate timed out');
+                  }
+                  lastStompRecoveryAt = Date.now();
+                } catch (error) {
+                  intentionalStompReconnect = false;
+                  warnServiceLifecycle('STOMP restart failed', error);
+                }
               }
             }
 
             if (
               server_mode === 'P2S' &&
               stompClient &&
-              ((stompWakeRecovery && !stompClient.connected) ||
-                shouldRestartDisconnectedStomp({
-                  connected: stompClient.connected,
-                  active: stompClient.active,
-                  disconnectedSince: stompDisconnectedSince,
-                  lastRecoveryAt: lastStompRecoveryAt,
-                  now: Date.now(),
-                  recoveryIntervalMs: stompRecoveryIntervalMs,
-                }))
+              shouldRestartDisconnectedStomp({
+                connected: stompClient.connected,
+                active: stompClient.active,
+                disconnectedSince: stompDisconnectedSince,
+                lastRecoveryAt: lastStompRecoveryAt,
+                now: Date.now(),
+                recoveryIntervalMs: stompRecoveryIntervalMs,
+              })
             ) {
-              stompWakeRecovery = false;
               lastStompRecoveryAt = Date.now();
               warnServiceLifecycle(
                 'STOMP recovery heartbeat restarting disconnected client',
@@ -2626,10 +2595,9 @@ module.exports = async (inputData = null) => {
               );
               try {
                 healthPhase('recovering_stomp');
-                if (stompClient.active) {
-                  await stompClient.deactivate({ force: true });
-                }
-                stompClient.activate();
+                await restartStompClient(stompClient, {
+                  isCancelled: () => serviceRun.isCancellationRequested(),
+                });
               } catch (error) {
                 warnServiceLifecycle(
                   'STOMP recovery heartbeat failed',
@@ -2660,13 +2628,6 @@ module.exports = async (inputData = null) => {
                 );
                 // Clearing a stale watchdog notification must not stop syncing.
               }
-            }
-
-            if (Date.now() >= nextForegroundNotificationCheckAt) {
-              nextForegroundNotificationCheckAt =
-                Date.now() + FOREGROUND_NOTIFICATION_CHECK_INTERVAL_MS;
-              healthPhase('checking_notification');
-              await recoverForegroundNotificationIfMissing();
             }
 
             // check if user wants to download files
@@ -2715,24 +2676,40 @@ module.exports = async (inputData = null) => {
 
         await pollFlagsLoop();
       } catch (error) {
+        // A runtime failure is not Stop: wsIsRunning keeps the user's intent
+        // and the native service starts a fresh runner after a backoff.
+        failed = true;
         warnServiceLifecycle('foreground callback failed', error);
-        await setDataInAsyncStorage('wsStatusMessage', '❌ Error:' + error);
-        await setDataInAsyncStorage('wsIsRunning', 'false');
-        await setDataInAsyncStorage('wsForegroundServiceTerminated', 'true');
-        cleanupClipboardListeners();
-        await notifee.stopForegroundService();
+        try {
+          await setDataInAsyncStorage(
+            'wsStatusMessage',
+            '❌ Error: ' + error + ' (restarting)',
+          );
+        } catch (statusError) {
+          warnServiceLifecycle('failed to record runner failure', statusError);
+        }
       } finally {
         releaseResender?.();
+        if (failed) {
+          try {
+            await cleanupTransport?.();
+          } catch (cleanupError) {
+            warnServiceLifecycle('transport cleanup after failure failed', cleanupError);
+          }
+          cleanupClipboardListeners();
+        }
       }
     },
   );
+}
 
+// Start (or restart) clipboard sync. The native SyncForegroundService owns the
+// foreground notification and runs the registered runner as a headless task.
+const startSyncService = async (inputData = null) => {
   try {
-    logServiceLifecycle('displaying foreground notification');
-    const notificationData = inputData?.launchReason
-      ? { launchReason: String(inputData.launchReason) }
-      : undefined;
-    await displayForegroundServiceNotification(notificationData);
+    const launchReason = inputData?.launchReason
+      ? String(inputData.launchReason)
+      : 'USER_START';
 
     // Create a notification channel for download progress
     await notifee.createChannel({
@@ -2748,10 +2725,21 @@ module.exports = async (inputData = null) => {
       importance: AndroidImportance.HIGH,
     });
 
-    logServiceLifecycle('foreground notification displayed');
+    logServiceLifecycle('starting native sync service', { launchReason });
+    const started =
+      await NativeModules.NativeBridgeModule.startSyncService(launchReason);
+    if (!started) {
+      return [false, 'Android did not allow the sync service to start'];
+    }
     return [true, 'Foreground service is running'];
   } catch (error) {
-    warnServiceLifecycle('failed to display foreground notification', error);
+    warnServiceLifecycle('failed to start native sync service', error);
     return [false, error];
   }
 };
+
+module.exports = startSyncService;
+module.exports.runSyncServiceTask = async (data = null) => {
+  await syncTaskEntry?.(data);
+};
+module.exports.stopSyncService = stopNativeSyncService;

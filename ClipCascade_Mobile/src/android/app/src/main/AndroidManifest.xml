@@ -79,7 +79,8 @@
         </intent-filter>
       </receiver>
       <service
-        android:name=".HeadlessTaskService"
+        android:name=".SyncForegroundService"
+        android:foregroundServiceType="remoteMessaging"
         android:exported="false" />
 
       <provider

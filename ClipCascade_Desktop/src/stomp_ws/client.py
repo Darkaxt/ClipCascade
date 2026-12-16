@@ -8,6 +8,7 @@ import logging
 from core.constants import *
 
 VERSIONS = "1.0,1.1"
+DISCONNECT_JOIN_TIMEOUT_SECONDS = 10
 
 
 class Client:
@@ -80,8 +81,9 @@ class Client:
             logging.debug("Sent heartbeat frame")
             return
 
-        logging.debug("\n<<< " + str(message))
         frame = Frame.unmarshall_single(message)
+        # Frames carry credentials and clipboard content: log the command only.
+        logging.debug("<<< " + str(frame.command))
         _results = []
         if frame.command == "CONNECTED":
             self.connected = True
@@ -112,7 +114,7 @@ class Client:
 
                 _results.append(onreceive(frame))
             else:
-                info = "Unhandled received MESSAGE: " + str(frame)
+                info = "Unhandled received MESSAGE: " + str(frame.command)
                 logging.debug(info)
                 _results.append(info)
         elif frame.command == "RECEIPT":
@@ -133,7 +135,7 @@ class Client:
 
     def _transmit(self, command, headers, body=None):
         out = Frame.marshall(command, headers, body)
-        logging.debug("\n>>> " + out)
+        logging.debug(">>> " + str(command))
         self.ws.send(out)
 
     def connect(
@@ -171,7 +173,13 @@ class Client:
         self.on_close_callback = None
         self.ws.close()
         if self._thread is not None and self._thread is not current_thread():
-            self._thread.join()
+            # Bounded: a socket that never closes must not hang the caller.
+            self._thread.join(timeout=DISCONNECT_JOIN_TIMEOUT_SECONDS)
+            if self._thread.is_alive():
+                logging.warning(
+                    "WebSocket thread did not stop within %ss",
+                    DISCONNECT_JOIN_TIMEOUT_SECONDS,
+                )
         self._clean_up()
 
         if disconnectCallback is not None:

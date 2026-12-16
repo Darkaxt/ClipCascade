@@ -35,12 +35,26 @@ class Config:
             "ssl_ca_bundle": "",
         }
 
+    @staticmethod
+    def persistable_password(data: dict) -> str:
+        """
+        The login form puts the typed password into data["password"]; only
+        its SHA3-512 hash may reach disk, and only with Save Password on.
+        """
+        value = data.get("password") or ""
+        if not data.get("save_password"):
+            return ""
+        if re.fullmatch(r"[0-9a-f]{128}", value):
+            return value
+        return ""
+
     def save(self):
         """
         Save data to file
         """
         try:
             temp = self.data.copy()
+            temp["password"] = Config.persistable_password(self.data)
             if self.data.get("cipher_enabled") and self.data.get("hashed_password"):
                 temp["hashed_password"] = base64.b64encode(
                     temp["hashed_password"]

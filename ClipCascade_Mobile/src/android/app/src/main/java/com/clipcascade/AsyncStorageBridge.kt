@@ -63,7 +63,8 @@ class AsyncStorageBridge(private val context: Context) {
         return true
     }
 
-    // Method to get a value by key
+    // Returns null only for a missing key. A read error is thrown: callers must
+    // not mistake an unreadable preference for "sync stopped".
     fun getValue(key: String): String? {
         ensureConnection()
 
@@ -77,7 +78,7 @@ class AsyncStorageBridge(private val context: Context) {
                 null,                   // Group by
                 null,                   // Having
                 null                    // Order
-            ) ?: return null
+            ) ?: throw IllegalStateException("AsyncStorage database is unavailable")
 
             var value: String? = null
             if (cursor.moveToFirst()) {
@@ -87,7 +88,7 @@ class AsyncStorageBridge(private val context: Context) {
             return value
         } catch (e: Exception) {
             Log.e(TAG, "Error retrieving value for key $key", e)
-            return null
+            throw e
         } finally {
             cursor?.close()
         }
@@ -112,13 +113,16 @@ class AsyncStorageBridge(private val context: Context) {
                 put(KEY_COLUMN, key)
                 put(VALUE_COLUMN, "\"$value\"")
             }
-            db?.insertWithOnConflict(
+            val row = db?.insertWithOnConflict(
                 TABLE_CATALYST,                   // Table name
                 null,                             //NullColumnHack 
                 values,                           // ContentValues containing the key-value pair
                 SQLiteDatabase.CONFLICT_REPLACE   // Replace if key already exists
-            )
-            return true
+            ) ?: -1L
+            if (row == -1L) {
+                Log.e(TAG, "Value for key $key was not written")
+            }
+            return row != -1L
         } catch (e: Exception) {
             Log.e(TAG, "Error setting value for key $key", e)
             return false

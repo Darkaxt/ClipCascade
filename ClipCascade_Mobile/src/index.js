@@ -14,4 +14,9 @@ import App from './App';
 import {name as appName} from './app.json';
 
 AppRegistry.registerComponent(appName, () => App);
-AppRegistry.registerHeadlessTask('Restart', () => require('./HeadlessTask'));
+// The native SyncForegroundService runs this task, including after Android
+// recreates the service on its own (START_STICKY) with no UI.
+AppRegistry.registerHeadlessTask(
+  'SyncForegroundService',
+  () => require('./StartForegroundService').runSyncServiceTask,
+);

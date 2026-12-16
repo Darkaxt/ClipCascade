@@ -28,6 +28,11 @@ class SessionValidationResult:
         return "; ".join(parts)
 
 
+# Every HTTP call has a deadline; without one a dead link blocks the caller
+# (login, startup, tray actions) indefinitely.
+REQUEST_TIMEOUT_SECONDS = 15
+
+
 class RequestManager:
     def __init__(self, config: Config):
         self.config = config
@@ -72,6 +77,12 @@ class RequestManager:
                 if result.valid:
                     logging.info("API key authentication successful")
                     return True, "API key accepted", self.config.data.get("cookie")
+                if result.valid is None:
+                    # Unreachable or erroring server: the key is not rejected
+                    # and must not be cleared.
+                    msg = "Server unavailable: " + result.summary()
+                    logging.error(msg)
+                    return False, msg, self.config.data.get("cookie")
                 msg = "API key rejected: " + result.summary()
                 logging.error(msg)
                 return False, msg, None
@@ -82,6 +93,7 @@ class RequestManager:
             response = session.get(
                 self.config.data["server_url"] + LOGIN_URL,
                 verify=self._verify(),
+                timeout=REQUEST_TIMEOUT_SECONDS,
             )
 
             if response.status_code != 200:
@@ -103,6 +115,7 @@ class RequestManager:
                 data=form_data,
                 allow_redirects=False,
                 verify=self._verify(),
+                timeout=REQUEST_TIMEOUT_SECONDS,
             )
             location = response.headers.get("Location", "")
             redirected_to_login_error = (
@@ -186,13 +199,8 @@ class RequestManager:
 
     def get_metadata(self) -> dict:
         try:
-            response = RequestManager.get(
-                url=METADATA_URL,
-                headers={
-                    "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
-                },
-                verify=True,
-            )
+            # Public file on GitHub: never send server credentials there.
+            response = RequestManager.get(url=METADATA_URL, verify=True)
             if response.status_code == 200:
                 # metadata request successful
                 return response.json()
@@ -282,7 +290,9 @@ class RequestManager:
         A generic GET mapper for handling GET requests.
         """
         try:
-            response = request_get(url, headers=headers, verify=verify)
+            response = request_get(
+                url, headers=headers, verify=verify, timeout=REQUEST_TIMEOUT_SECONDS
+            )
             response.raise_for_status()  # Will raise an HTTPError if the HTTP request returned an unsuccessful status code
             return response
         except Exception as e:
@@ -297,7 +307,13 @@ class RequestManager:
         A generic POST mapper for handling POST requests.
         """
         try:
-            response = request_post(url, data=data, headers=headers, verify=verify)
+            response = request_post(
+                url,
+                data=data,
+                headers=headers,
+                verify=verify,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
             response.raise_for_status()  # Will raise an HTTPError if the HTTP request returned an unsuccessful status code
             return response
         except Exception as e:

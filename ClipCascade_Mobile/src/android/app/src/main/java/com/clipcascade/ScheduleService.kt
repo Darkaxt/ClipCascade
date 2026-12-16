@@ -14,7 +14,6 @@ import android.app.PendingIntent
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import android.util.Log
-import com.facebook.react.HeadlessJsTaskService
 
 
 class ScheduleService(context: Context, workerParams: WorkerParameters) : CoroutineWorker(context, workerParams) {
@@ -52,11 +51,6 @@ class ScheduleService(context: Context, workerParams: WorkerParameters) : Corout
         // show notification if foreground service is not running
         try {
             Log.i(TAG, "Watchdog worker started")
-            if(!hasNotificationPermission(applicationContext)) {
-                Log.w(TAG, "Notification permission is missing; watchdog cannot alert")
-                return Result.success()
-            }
-
             val bridgeData = AsyncStorageBridge(applicationContext)
             if(!enableForegroundService(bridgeData)) {
                 Log.i(TAG, "Foreground service preference is disabled; skipping watchdog probe")
@@ -71,21 +65,27 @@ class ScheduleService(context: Context, workerParams: WorkerParameters) : Corout
                 return Result.success()
             }
 
-            Log.w(TAG, "Foreground JS service missed initial health ping; requesting headless restart ${NativeBridgeModule.serviceHealthDiagnostic()}")
+            Log.w(TAG, "Foreground JS service missed initial health ping; requesting sync service restart ${NativeBridgeModule.serviceHealthDiagnostic()}")
             bridgeData.setValue("foreground_service_stopped_running", "true")
-            if (requestHeadlessRestart()) {
+            if (SyncForegroundService.start(applicationContext, EVENT_SERVICE_INACTIVE)) {
                 if(foregroundServiceIsActive(bridgeData, "post-restart", RESTART_PROBE_ATTEMPTS)) {
                     Log.i(TAG, "Foreground JS service answered post-restart health ping")
                     bridgeData.setValue("foreground_service_stopped_running", "false")
                     removeNotificationIfPresent(applicationContext)
                     return Result.success()
                 }
-                Log.w(TAG, "Foreground JS service still inactive after headless restart probe")
+                Log.w(TAG, "Foreground JS service still inactive after restart probe")
             } else {
-                Log.w(TAG, "Headless restart request failed before post-restart probe")
+                Log.w(TAG, "Sync service restart refused before post-restart probe")
             }
 
-            showNotificationIfNotPresent()
+            // Only the alert needs notification permission; the probe and the
+            // restart above run regardless.
+            if (hasNotificationPermission(applicationContext)) {
+                showNotificationIfNotPresent()
+            } else {
+                Log.w(TAG, "Notification permission is missing; watchdog cannot alert")
+            }
 
             return Result.success()
         } catch (e: Exception) {
@@ -93,22 +93,6 @@ class ScheduleService(context: Context, workerParams: WorkerParameters) : Corout
             return Result.failure()
         }
     }
-
-    private fun requestHeadlessRestart(): Boolean {
-        try {
-            val intent = Intent(applicationContext, HeadlessTaskService::class.java).apply {
-                putExtra("event", EVENT_SERVICE_INACTIVE)
-            }
-            val componentName = applicationContext.startService(intent)
-            HeadlessJsTaskService.acquireWakeLockNow(applicationContext)
-            Log.i(TAG, "Headless restart service requested: $componentName")
-            return componentName != null
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to request headless foreground service restart", e)
-            return false
-        }
-    }
-
 
     fun enableForegroundService(bridgeData: AsyncStorageBridge) : Boolean {
         // Get websocket(foreground service) status (enabled/disabled)
@@ -128,6 +112,10 @@ class ScheduleService(context: Context, workerParams: WorkerParameters) : Corout
         Log.i(TAG, "Probing foreground JS service label=$label attempts=$attempts previousEcho=$previousEcho")
         val pingWritten = bridgeData.setValue("echo", "ping")
         Log.i(TAG, "Foreground JS service probe ping write label=$label success=$pingWritten")
+        if (!pingWritten) {
+            // Without a fresh ping an old "pong" would read as a live service.
+            throw IllegalStateException("Watchdog ping was not written")
+        }
         val startedAt = System.currentTimeMillis()
         repeat(attempts) { attempt ->
             delay(PROBE_INTERVAL_MS)

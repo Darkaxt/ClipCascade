@@ -41,6 +41,10 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
 
     companion object {
         private const val TAG = "NativeBridgeModule"
+        // Hard ceilings independent of the provider-reported size: an
+        // OutOfMemoryError on a native module thread kills the process.
+        private const val MAX_NATIVE_FILE_BYTES = 64L * 1024 * 1024
+        private const val MAX_IMAGE_PIXELS = 32L * 1024 * 1024
         @Volatile private var serviceHealthPhase = "not_started"
         @Volatile private var serviceHealthPhaseAt = 0L
 
@@ -196,6 +200,16 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
     }
 
     @ReactMethod
+    fun startSyncService(reason: String, promise: Promise) {
+        promise.resolve(SyncForegroundService.start(reactApplicationContext, reason))
+    }
+
+    @ReactMethod
+    fun stopSyncService() {
+        SyncForegroundService.stop(reactApplicationContext)
+    }
+
+    @ReactMethod
     fun clearInactiveServiceNotification() {
         try {
             ScheduleService.removeNotificationIfPresent(reactApplicationContext)
@@ -257,19 +271,39 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
             val trimmedUri = contentUri.trim()
             val uri = Uri.parse(trimmedUri)
             reactApplicationContext.contentResolver.openInputStream(uri)?.use { inputStream ->
-                val bytes = inputStream.readBytes()
-                val base64String = Base64.encodeToString(bytes, Base64.DEFAULT)
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = inputStream.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_NATIVE_FILE_BYTES) {
+                        promise.reject("TOO_LARGE", "File is larger than ${MAX_NATIVE_FILE_BYTES} bytes")
+                        return
+                    }
+                    output.write(buffer, 0, read)
+                }
+                val base64String = Base64.encodeToString(output.toByteArray(), Base64.DEFAULT)
                 promise.resolve(base64String)
             } ?: run {
                 promise.reject("ERROR", "Failed to open file stream. Invalid URI or file access denied. ${trimmedUri}")
             }
+        } catch (e: OutOfMemoryError) {
+            promise.reject("OUT_OF_MEMORY", "Not enough memory to read the file")
         } catch (e: Exception) {
             promise.reject("ERROR", "Failed to get file bytes: ${e.message}")
         }
     }
 
     fun convertAnySupportedImageToPng(imageBytes: ByteArray): ByteArray? {
-        // 1. Decode to a Bitmap
+        // 1. Check the decoded size before allocating it
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+            bounds.outWidth.toLong() * bounds.outHeight > MAX_IMAGE_PIXELS) {
+            return null
+        }
         val bitmap: Bitmap? = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
 
         if (bitmap == null) {
@@ -281,6 +315,7 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
         val outputStream = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream) // 100% quality
         
+        bitmap.recycle()
         // 3. Retrieve the PNG bytes
         return outputStream.toByteArray()
     }
@@ -321,6 +356,8 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
 
             promise.resolve("Image copied to clipboard.")
 
+        } catch (e: OutOfMemoryError) {
+            promise.reject("OUT_OF_MEMORY", "Not enough memory to apply the image")
         } catch (e: Exception) {
             promise.reject("ERROR", "Failed to copy image to clipboard: ${e.message}")
         }

@@ -5,6 +5,8 @@ import {
   shouldAutoRecoverForegroundService,
   shouldPersistStoppedStateAfterSessionValidation,
   shouldRestartDisconnectedStomp,
+  SESSION_STATE,
+  classifySessionResponse,
 } from '../ServiceHealth';
 
 describe('service health decisions', () => {
@@ -132,5 +134,17 @@ describe('STOMP connection recovery', () => {
         recoveryIntervalMs: 60000,
       }),
     ).toBe(false);
+  });
+});
+
+describe('session validation outcome', () => {
+  test('only a confirmed rejection may clear credentials', () => {
+    expect(classifySessionResponse({ ok: true, status: 200, body: 'OK' })).toBe(SESSION_STATE.VALID);
+    expect(classifySessionResponse({ ok: false, status: 401, body: '' })).toBe(SESSION_STATE.REJECTED);
+    expect(classifySessionResponse({ ok: false, status: 403, body: '' })).toBe(SESSION_STATE.REJECTED);
+    // An expired cookie session is answered with the login page.
+    expect(classifySessionResponse({ ok: true, status: 200, body: '<html>' })).toBe(SESSION_STATE.REJECTED);
+    expect(classifySessionResponse({ ok: false, status: 502, body: '' })).toBe(SESSION_STATE.UNKNOWN);
+    expect(classifySessionResponse({ ok: false, status: 503, body: '' })).toBe(SESSION_STATE.UNKNOWN);
   });
 });

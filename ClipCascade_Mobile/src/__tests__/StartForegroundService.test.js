@@ -2,7 +2,6 @@ let mockNativeEventListeners = {};
 let mockNativeModules;
 let mockWsIsRunning = true;
 let mockEcho = '';
-let mockForegroundServiceCallback;
 
 jest.mock('react-native', () => ({
   NativeEventEmitter: jest.fn().mockImplementation(() => ({
@@ -36,10 +35,6 @@ jest.mock('@notifee/react-native', () => ({
     cancelNotification: jest.fn(async () => {}),
     displayNotification: jest.fn(async () => {}),
     getDisplayedNotifications: jest.fn(async () => []),
-    registerForegroundService: jest.fn(callback => {
-      mockForegroundServiceCallback = callback;
-    }),
-    stopForegroundService: jest.fn(async () => {}),
   },
 }));
 
@@ -93,6 +88,8 @@ jest.mock('../ClipboardEventLog', () => ({
 mockNativeModules = {
   NativeBridgeModule: {
     clearInactiveServiceNotification: jest.fn(),
+    startSyncService: jest.fn(async () => true),
+    stopSyncService: jest.fn(),
     getFlagsSync: jest.fn(),
     copyTextToClipboard: jest.fn(async () => true),
     waitForServiceTick: jest.fn(() => new Promise(resolve => setTimeout(resolve, 1000))),
@@ -118,6 +115,7 @@ const {
 const { Client } = require('@stomp/stompjs');
 const { armLocalClipboardReplay } = require('../LocalClipboardReplay');
 const StartForegroundService = require('../StartForegroundService');
+const runTask = data => StartForegroundService.runSyncServiceTask(data);
 const { resendClipboardText } = require('../ClipboardResend');
 
 describe('StartForegroundService notification contract', () => {
@@ -166,25 +164,19 @@ describe('StartForegroundService notification contract', () => {
     jest.useRealTimers();
   });
 
-  test('uses a stable visible notification for the foreground service', async () => {
+  test('starts the native sync service with its launch reason', async () => {
+    const bridge = mockNativeModules.NativeBridgeModule;
+    expect(await StartForegroundService({ launchReason: 'BOOT_COMPLETED' })).toEqual([
+      true,
+      'Foreground service is running',
+    ]);
+    expect(bridge.startSyncService).toHaveBeenLastCalledWith('BOOT_COMPLETED');
     await StartForegroundService();
-
-    expect(notifee.createChannel).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'ClipCascade_Foreground_Service',
-        name: 'ClipCascade Monitor',
-      }),
-    );
-    expect(notifee.displayNotification).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'ClipCascade_Foreground_Service_Notification_Id',
-        title: 'ClipCascade',
-        android: expect.objectContaining({
-          channelId: 'ClipCascade_Foreground_Service',
-          asForegroundService: true,
-        }),
-      }),
-    );
+    expect(bridge.startSyncService).toHaveBeenLastCalledWith('USER_START');
+    bridge.startSyncService.mockResolvedValueOnce(false);
+    expect((await StartForegroundService())[0]).toBe(false);
+    // The native service owns the foreground notification.
+    expect(notifee.displayNotification).not.toHaveBeenCalled();
   });
 
   test('does not publish a Shizuku outage notification during boot startup grace', async () => {
@@ -218,12 +210,7 @@ describe('StartForegroundService notification contract', () => {
       status: 'disconnected',
     });
 
-    await StartForegroundService({ launchReason: 'BOOT_COMPLETED' });
-    const foregroundNotification = notifee.displayNotification.mock.calls.find(
-      ([notification]) =>
-        notification.id === 'ClipCascade_Foreground_Service_Notification_Id',
-    )[0];
-    const foregroundRun = mockForegroundServiceCallback(foregroundNotification);
+    const foregroundRun = runTask({ launchReason: 'BOOT_COMPLETED' });
 
     for (
       let attempts = 0;
@@ -233,7 +220,6 @@ describe('StartForegroundService notification contract', () => {
       await Promise.resolve();
     }
 
-    const bootNotificationData = foregroundNotification.data;
     const shizukuStatusDuringBoot = storage.shizuku_status;
     const postedUnavailableNotification =
       notifee.displayNotification.mock.calls.some(
@@ -247,9 +233,6 @@ describe('StartForegroundService notification contract', () => {
     await Promise.resolve();
     await foregroundRun;
 
-    expect(bootNotificationData).toEqual({
-      launchReason: 'BOOT_COMPLETED',
-    });
     expect(shizukuStatusDuringBoot).toBe('startup_pending');
     expect(postedUnavailableNotification).toBe(false);
     expect(notifee.displayNotification).not.toHaveBeenCalledWith(
@@ -260,8 +243,7 @@ describe('StartForegroundService notification contract', () => {
   });
 
   test('does not require server self-echo before sending another P2S clipboard item', async () => {
-    await StartForegroundService();
-    const foregroundRun = mockForegroundServiceCallback({
+    const foregroundRun = runTask({
       id: 'ClipCascade_Foreground_Service_Notification_Id',
     });
 
@@ -383,8 +365,7 @@ describe('StartForegroundService notification contract', () => {
   });
 
   test('deactivates the previous STOMP client before a replacement run connects', async () => {
-    await StartForegroundService();
-    const firstRun = mockForegroundServiceCallback({ id: 'first' });
+    const firstRun = runTask({ id: 'first' });
 
     for (
       let attempts = 0;
@@ -396,7 +377,7 @@ describe('StartForegroundService notification contract', () => {
 
     const firstClient = Client.mock.instances[0];
     await firstClient.activate.mock.results[0].value;
-    const replacementRun = mockForegroundServiceCallback({ id: 'replacement' });
+    const replacementRun = runTask({ id: 'replacement' });
 
     jest.advanceTimersByTime(1000);
     await firstRun;
@@ -423,8 +404,7 @@ describe('StartForegroundService notification contract', () => {
   });
 
   test('discards stalled STOMP recovery and continues answering watchdog pings', async () => {
-    await StartForegroundService();
-    const foregroundRun = mockForegroundServiceCallback({ id: 'recovery' });
+    const foregroundRun = runTask({ id: 'recovery' });
     for (
       let attempts = 0;
       attempts < 20 && !Client.mock.instances[0]?.activate;
@@ -461,8 +441,7 @@ describe('StartForegroundService notification contract', () => {
   });
 
   test('does not send text restored from activity history', async () => {
-    await StartForegroundService();
-    const foregroundRun = mockForegroundServiceCallback({
+    const foregroundRun = runTask({
       id: 'ClipCascade_Foreground_Service_Notification_Id',
     });
 
@@ -502,5 +481,84 @@ describe('StartForegroundService notification contract', () => {
     jest.advanceTimersByTime(1000);
     await Promise.resolve();
     await foregroundRun;
+  });
+
+  const startConnectedRun = async data => {
+    const run = runTask(data);
+    for (
+      let attempts = 0;
+      attempts < 20 && !Client.mock.instances[0]?.activate;
+      attempts += 1
+    ) {
+      await Promise.resolve();
+    }
+    const client = Client.mock.instances[0];
+    await client.activate.mock.results[0].value;
+    return { run, client };
+  };
+
+  test('screen-off and wake restarts never wait for a broker receipt', async () => {
+    const bridge = mockNativeModules.NativeBridgeModule;
+    let interactive = false;
+    bridge.isInteractive = jest.fn(() => interactive);
+    const { run, client } = await startConnectedRun({ id: 'idle' });
+    client.deactivate.mockImplementation(async options => {
+      if (!options?.force) {
+        // A silently dead link never answers DISCONNECT or closes.
+        await new Promise(() => {});
+      }
+      client.active = false;
+      client.connected = false;
+    });
+
+    // First tick records when the screen went off.
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(client.heartbeatIncoming).toBeUndefined();
+    jest.setSystemTime(Date.now() + 61000);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(client.heartbeatIncoming).toBe(300000);
+    expect(client.reconnectDelay).toBe(300000);
+    mockEcho = 'ping';
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(storage.echo).toBe('pong');
+
+    interactive = true;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(client.heartbeatIncoming).toBe(20000);
+    expect(client.reconnectDelay).toBe(10000);
+    expect(client.deactivate).not.toHaveBeenCalledWith();
+    expect(client.deactivate.mock.calls.every(([options]) => options?.force === true)).toBe(true);
+    expect(client.activate).toHaveBeenCalledTimes(3);
+
+    mockWsIsRunning = false;
+    await jest.advanceTimersByTimeAsync(1000);
+    await run;
+    delete bridge.isInteractive;
+  });
+
+  test('a runtime failure keeps sync enabled and releases the transport', async () => {
+    const bridge = mockNativeModules.NativeBridgeModule;
+    storage.wsIsRunning = 'true';
+    const { run, client } = await startConnectedRun({ id: 'failure' });
+    bridge.waitForServiceTick.mockImplementationOnce(() =>
+      Promise.reject(new Error('tick failed')),
+    );
+    await jest.advanceTimersByTimeAsync(1000);
+    await jest.advanceTimersByTimeAsync(1000);
+    await run;
+
+    expect(storage.wsIsRunning).toBe('true');
+    expect(storage.wsStatusMessage).toContain('restarting');
+    expect(client.deactivate).toHaveBeenCalledWith({ force: true });
+    expect(bridge.stopSyncService).not.toHaveBeenCalled();
+  });
+
+  test('Stop stops the native service', async () => {
+    const { run } = await startConnectedRun({ id: 'stop' });
+    mockWsIsRunning = false;
+    await jest.advanceTimersByTimeAsync(1000);
+    await run;
+    expect(mockNativeModules.NativeBridgeModule.stopSyncService).toHaveBeenCalled();
+    expect(storage.wsForegroundServiceTerminated).toBe('true');
   });
 });

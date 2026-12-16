@@ -30,6 +30,9 @@ class ShizukuClipboardModule(
         private const val TAG = "ShizukuClipboard"
         private const val REQUEST_CODE = 4217
         private const val POLL_INTERVAL_MS = 750L
+        private const val STARTUP_READ_ATTEMPTS = 3
+        private const val STARTUP_RETRY_DELAY_MS = 500L
+        private const val MAX_CONSECUTIVE_POLL_FAILURES = 5
 
         private const val STATUS_PERMISSION_PENDING = "permission_pending"
         private const val STATUS_NOT_AUTHORIZED = "not_authorized"
@@ -134,7 +137,7 @@ class ShizukuClipboardModule(
         }
 
         val initialEvent = try {
-            readClipboardEvent()
+            readClipboardEventWithRetry()
         } catch (e: Throwable) {
             Log.w(TAG, "Shizuku clipboard backend unsupported during startup", e)
             listening.set(false)
@@ -188,7 +191,26 @@ class ShizukuClipboardModule(
         }
     }
 
+    // One failed binder call (a busy system_server, a transient Shizuku
+    // restart) must not disable capture for the rest of the run.
+    private fun readClipboardEventWithRetry(): Snapshot? {
+        var lastError: Throwable? = null
+        repeat(STARTUP_READ_ATTEMPTS) { attempt ->
+            try {
+                return readClipboardEvent()
+            } catch (e: Throwable) {
+                lastError = e
+                Log.w(TAG, "Shizuku clipboard startup read failed attempt=${attempt + 1}", e)
+                if (attempt + 1 < STARTUP_READ_ATTEMPTS) {
+                    Thread.sleep(STARTUP_RETRY_DELAY_MS)
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("Shizuku clipboard read failed")
+    }
+
     private fun pollClipboardLoop() {
+        var consecutiveFailures = 0
         while (listening.get()) {
             val status = resolveStatus()
             if (status != STATUS_CONNECTED) {
@@ -199,14 +221,18 @@ class ShizukuClipboardModule(
 
             try {
                 val snapshot = readClipboardEvent()
+                consecutiveFailures = 0
                 if (observations.observe(snapshot?.let { buildEventSignature(it.event) }, snapshot?.timestamp ?: 0)) {
                     sendEventToJS("onClipboardChange", snapshot!!.event)
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "Shizuku clipboard polling failed", e)
-                emitStatusIfChanged(STATUS_UNSUPPORTED)
-                stopListeningInternal(joinThread = false)
-                return
+                consecutiveFailures += 1
+                Log.w(TAG, "Shizuku clipboard polling failed consecutive=$consecutiveFailures", e)
+                if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+                    emitStatusIfChanged(STATUS_UNSUPPORTED)
+                    stopListeningInternal(joinThread = false)
+                    return
+                }
             }
 
             try {

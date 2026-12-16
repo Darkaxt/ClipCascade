@@ -122,3 +122,24 @@ export const probeForegroundService = async ({
 
   return false;
 };
+
+// Session validation has three outcomes. Only a confirmed rejection may clear
+// stored credentials or stop sync; a timeout, network failure or server error
+// says nothing about the session and must keep everything as it is.
+export const SESSION_STATE = Object.freeze({
+  VALID: 'valid',
+  REJECTED: 'rejected',
+  UNKNOWN: 'unknown',
+});
+
+export const classifySessionResponse = ({ ok, status, body }) => {
+  if (ok && body === 'OK') {
+    return SESSION_STATE.VALID;
+  }
+  // 401/403, or a 2xx that is not the validation answer (an expired cookie
+  // session is redirected to the login page).
+  if (status === 401 || status === 403 || ok) {
+    return SESSION_STATE.REJECTED;
+  }
+  return SESSION_STATE.UNKNOWN;
+};

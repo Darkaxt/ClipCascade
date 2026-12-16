@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewTreeObserver
@@ -32,8 +33,17 @@ class ClipboardFloatingActivity : AppCompatActivity() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         reactContext = getReactContext()
 
-        createFloatingView()
-        makeFloatingViewInFocus()
+        // Overlay calls throw when the overlay permission was revoked or the
+        // window token is gone; on the main thread that would kill the whole
+        // process, sync service included.
+        try {
+            createFloatingView()
+            makeFloatingViewInFocus()
+        } catch (e: Exception) {
+            Log.w(TAG, "Floating clipboard reader unavailable", e)
+            removeFloatingView()
+            return
+        }
 
         globalLayoutListener = object : ViewTreeObserver.OnGlobalLayoutListener {
             override fun onGlobalLayout() {
@@ -41,9 +51,13 @@ class ClipboardFloatingActivity : AppCompatActivity() {
                     floatingView.viewTreeObserver.removeOnGlobalLayoutListener(this)
                     getClipboardContent()
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Log.w(TAG, "Floating clipboard read failed", e)
                 } finally {
-                    makeFloatingViewOutOfFocus()
+                    try {
+                        makeFloatingViewOutOfFocus()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Unable to release overlay focus", e)
+                    }
                     removeFloatingView()
                 }
             }
@@ -125,11 +139,15 @@ class ClipboardFloatingActivity : AppCompatActivity() {
         }
     }
 
-    private fun getReactContext(): ReactContext? {
-        val reactInstanceManager: ReactInstanceManager =
-            (applicationContext as MainApplication).reactNativeHost.reactInstanceManager
-        return reactInstanceManager.currentReactContext
-    }
+    private fun getReactContext(): ReactContext? =
+        try {
+            val reactInstanceManager: ReactInstanceManager =
+                (applicationContext as MainApplication).reactNativeHost.reactInstanceManager
+            reactInstanceManager.currentReactContext
+        } catch (e: Exception) {
+            Log.w(TAG, "React context unavailable", e)
+            null
+        }
 
     private fun removeFloatingView() {
         if (isViewAttached) {
@@ -137,10 +155,16 @@ class ClipboardFloatingActivity : AppCompatActivity() {
                 floatingView.viewTreeObserver.removeOnGlobalLayoutListener(globalLayoutListener)
             } catch (_: Exception) {}
 
-            windowManager.removeViewImmediate(floatingView)
+            try {
+                windowManager.removeViewImmediate(floatingView)
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to remove floating view", e)
+            }
             isViewAttached = false
         }
-        finish()
+        if (!isFinishing) {
+            finish()
+        }
     }
 
     override fun onDestroy() {
@@ -149,6 +173,8 @@ class ClipboardFloatingActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val TAG = "ClipboardFloating"
+
         fun getIntent(context: Context): Intent {
             return Intent(context.applicationContext, ClipboardFloatingActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or

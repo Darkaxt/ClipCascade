@@ -281,9 +281,10 @@ class P2PManager(WSInterface):
 
     async def _on_ws_message_async(self, message):
         try:
-            logging.debug("\n<<< " + str(message))
             data = json.loads(message)
             msg_type = data.get("type")
+            # Signalling messages carry SDP and peer data: log the type only.
+            logging.debug("<<< " + str(msg_type))
 
             if msg_type == "ASSIGNED_ID":
                 if self.my_peer_id is not None and self.my_peer_id != data["peerId"]:
@@ -352,7 +353,7 @@ class P2PManager(WSInterface):
                 return
 
             message = json.dumps(data)
-            logging.debug("\n>>> " + message)
+            logging.debug(">>> " + str(data.get("type")))
             self.ws_client.send(message)
         except Exception as e:
             logging.error(f"Failed to send websocket message: {e}")

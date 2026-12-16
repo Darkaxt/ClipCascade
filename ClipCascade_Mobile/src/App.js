@@ -50,6 +50,8 @@ import {
   probeForegroundService,
   shouldAutoRecoverForegroundService,
   shouldPersistStoppedStateAfterSessionValidation,
+  SESSION_STATE,
+  classifySessionResponse,
 } from './ServiceHealth';
 import { LOGIN_EXTRA_CONFIG_KEYS } from './SettingsConfig';
 import SettingsPage from './SettingsPage';
@@ -67,22 +69,25 @@ import { shouldApplyPolledStatusMessage } from './UiStatusMessage';
  * (file) android\app\src\main\java\com\clipcascade\ClipboardFloatingActivity.kt
  * (file) android\app\src\main\java\com\clipcascade\ClipboardListenerModule.kt
  * (file) android\app\src\main\java\com\clipcascade\ClipboardListenerPackage.kt
- * (file) android\app\src\main\java\com\clipcascade\HeadlessTaskService.kt
  * (file) android\app\src\main\java\com\clipcascade\MainActivity.kt
  * (file) android\app\src\main\java\com\clipcascade\MainApplication.kt
  * (file) android\app\src\main\java\com\clipcascade\NativeBridgeModule.kt
  * (file) android\app\src\main\java\com\clipcascade\NativeBridgePackage.kt
  * (file) android\app\src\main\java\com\clipcascade\ScheduleService.kt
+ * (file) android\app\src\main\java\com\clipcascade\SyncForegroundService.kt
  * (file) android\app\src\main\AndroidManifest.xml
  * (folder) android\app\src\main\res\
  * (file) android\app\build.gradle
  * (file) android\app\my-upload-key.keystore
  * (file) android\gradle.properties
  * (file) AsyncStorageManagement.js
- * (file) HeadlessTask.js
  * (file) index.js
  * (file) StartForegroundService.js
  */
+
+// Longest wait for the sync runner to confirm Stop before the native service
+// is stopped anyway.
+const STOP_WAIT_MS = 5000;
 
 // Main App
 export default function App() {
@@ -217,10 +222,8 @@ export default function App() {
       // remove work manager notification if exists
       await notifee.cancelAllNotifications();
 
-      // stop foreground service(if any)
-      await notifee.stopForegroundService();
-
-      // start foreground service
+      // start (or restart) the native sync service; a running runner is
+      // superseded by the new one
       const result = await StartForegroundService();
       if (result[0] === false) {
         throw result[1];
@@ -370,7 +373,15 @@ export default function App() {
           setLoadingPageMessage('Verifying Session...');
           const validResult = await validateSession(data_s);
           setEnableLoadingPage(false);
-          if (validResult[0]) {
+          // An unreachable server is not a rejected session: keep the stored
+          // credentials and let the user (or the service) carry on.
+          if (validResult[0] || validResult[2] === SESSION_STATE.UNKNOWN) {
+            if (!validResult[0]) {
+              await setDataInAsyncStorage(
+                'wsStatusMessage',
+                '⚠️ Server unreachable; session not verified: ' + validResult[1],
+              );
+            }
             //enable websocket page
             setEnableWSPage(true);
             if (
@@ -573,26 +584,36 @@ export default function App() {
         headers: buildAuthHeaders(data_s),
       });
 
-      if (response.ok && (await response.text()) === 'OK') {
+      const body = response.ok ? await response.text() : '';
+      const state = classifySessionResponse({
+        ok: response.ok,
+        status: response.status,
+        body,
+      });
+      if (state === SESSION_STATE.VALID) {
         return [
           true,
           hasApiKey(data_s)
             ? 'API key authentication is valid.'
             : 'Cookie authentication is valid.',
+          state,
         ];
-      } else {
+      }
+      if (state === SESSION_STATE.REJECTED) {
         return [
           false,
           hasApiKey(data_s)
             ? 'API key authentication is not valid.'
             : 'Cookie authentication is not valid.',
+          state,
         ];
       }
+      return [false, 'Server error ' + response.status, state];
     } catch (error) {
       if (error.name === 'AbortError') {
-        return [false, 'Error: Request timed out'];
+        return [false, 'Error: Request timed out', SESSION_STATE.UNKNOWN];
       }
-      return [false, error];
+      return [false, error, SESSION_STATE.UNKNOWN];
     }
   };
 
@@ -915,7 +936,10 @@ export default function App() {
           'foreground_service_stopped_running',
           'false',
         );
-        await restartForegroundService();
+        // A watchdog flag raised around a Stop must not undo it.
+        if (latest.wsIsRunning === 'true') {
+          await restartForegroundService();
+        }
       }
 
       if (latest.wsIsRunning === 'true' || latest.wsIsRunning === 'false') {
@@ -975,14 +999,19 @@ export default function App() {
           setWsPageMessage('🚀 Starting foreground service...');
           await onDisplayNotification();
         } else {
-          // wait for 1 sec so that foreground service can be terminated
+          // Give a live runner a moment to release its transport, then stop
+          // the native service regardless: a dead runner never answers.
           setWsPageMessage('⌛ Stopping foreground service...');
+          await setDataInAsyncStorage('foreground_service_stopped_running', 'false');
+          const stopDeadline = Date.now() + STOP_WAIT_MS;
           while (
+            Date.now() < stopDeadline &&
             (await getDataFromAsyncStorage('wsForegroundServiceTerminated')) ===
-            'false'
+              'false'
           ) {
             await new Promise(resolve => setTimeout(resolve, 100)); //100 ms
           }
+          NativeBridgeModule.stopSyncService?.();
           await notifee.cancelAllNotifications();
           setWsPageMessage('');
           setWsPageP2PMessage('');
@@ -1117,7 +1146,7 @@ export default function App() {
 
       if (rawPassword && hasApiKey(data_s)) {
         const validResult = await validateSession(data_s);
-        if (!validResult[0]) {
+        if (validResult[2] === SESSION_STATE.REJECTED) {
           data_s = await clearRejectedApiAuthFromStorage(data_s);
         }
       }
