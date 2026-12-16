@@ -7,7 +7,8 @@ Auditor: Astra 6.3 ("ClipCascade Auditor"), request `clipcascade-1797433946381`,
 verdict BLOCK at `9ff1cfb9b45cc73f0ec0bf084e6720b9abd63001` (3.2.0.41); round 2 BLOCK at
 `a54768cdc8aeab545380b8658c6675d2d8f668f6` (reopened A6-A8, new A28); round 3 BLOCK at
 `c0acefd80bc6abbba29f97662be7b5405e8f8408` (A6, A8 still open; A7, A28 resolved); round 4 BLOCK at
-`64beca12d7207c5db4c800fe8c31f763d02e2ce6` (A6 still open on Android; A8 resolved). Findings are
+`64beca12d7207c5db4c800fe8c31f763d02e2ce6` (A6 still open on Android; A8 resolved). Round 5: AUTHORIZE at
+`79a7e42f3e20652bfa4dcf588419e23299258cae` (all seven blockers closed). Findings are
 filed as GitHub issues labelled `audit` by the auditor; this ledger records the
 manager's ruling and where each one is fixed.
 
