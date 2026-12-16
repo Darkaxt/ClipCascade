@@ -175,6 +175,18 @@ describe('session validation outcome', () => {
     expect(
       classifySessionResponse({ ok: true, status: 200, body: '<html>', url: 'https://cc.example.test/maintenance', serverUrl: SERVER }),
     ).toBe(SESSION_STATE.UNKNOWN);
+    // Whatever the status, a reply from another origin is not this server's.
+    for (const [ok, status, body] of [[true, 200, 'OK'], [false, 401, ''], [false, 403, '']]) {
+      expect(
+        classifySessionResponse({ ok, status, body, url: 'https://proxy.example.test/login', serverUrl: SERVER }),
+      ).toBe(SESSION_STATE.UNKNOWN);
+    }
+    // This server's own endpoint refusing the session is a rejection.
+    for (const status of [401, 403]) {
+      expect(
+        classifySessionResponse({ ok: false, status, body: '', url: 'https://cc.example.test/validate-session', serverUrl: SERVER }),
+      ).toBe(SESSION_STATE.REJECTED);
+    }
     expect(isLoginPageUrl('http://cc.example.test/login', SERVER)).toBe(false);
     expect(isLoginPageUrl('https://cc.example.test:8443/login', SERVER)).toBe(false);
     expect(isLoginPageUrl('https://CC.example.test:443/login/', SERVER)).toBe(true);

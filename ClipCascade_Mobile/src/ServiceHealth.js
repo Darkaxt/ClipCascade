@@ -176,7 +176,19 @@ export const isLogoutSuccess = ({ ok, status, url, serverUrl }) =>
       /[?&]logout(?:[=&#]|$)/.test(url),
   );
 
+// fetch follows redirects, so a reply whose final URL is on another origin
+// came from something else (a proxy's sign-in or refusal page). Its status
+// says nothing about this server's session.
+const isForeignUrl = (url, serverUrl) => {
+  const target = splitUrl(url);
+  const server = splitUrl(serverUrl);
+  return Boolean(target && server && target.origin !== server.origin);
+};
+
 export const classifySessionResponse = ({ ok, status, body, url, serverUrl }) => {
+  if (isForeignUrl(url, serverUrl)) {
+    return SESSION_STATE.UNKNOWN;
+  }
   if (ok && body === 'OK') {
     return SESSION_STATE.VALID;
   }
