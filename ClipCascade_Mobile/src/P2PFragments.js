@@ -45,7 +45,7 @@ export const createFragmentAssembler = ({
       return active !== null;
     },
     expire() {
-      if (active && now() - active.startedAt > ttlMs) {
+      if (active && now() - active.lastAt > ttlMs) {
         active = null;
         return true;
       }
@@ -64,7 +64,7 @@ export const createFragmentAssembler = ({
       }
       const expired = this.expire();
       if (!active || active.id !== id) {
-        active = { id, total, parts: new Map(), bytes: 0, startedAt: now() };
+        active = { id, total, parts: new Map(), bytes: 0, lastAt: now() };
       } else if (active.total !== total) {
         active = null;
         return { status: 'invalid' };
@@ -81,6 +81,8 @@ export const createFragmentAssembler = ({
       }
       active.parts.set(index, text);
       active.bytes = nextBytes;
+      // The deadline runs from the last fragment, so a slow but live transfer completes.
+      active.lastAt = now();
       if (active.parts.size < total) {
         return { status: 'pending', received: active.parts.size, total, expired };
       }

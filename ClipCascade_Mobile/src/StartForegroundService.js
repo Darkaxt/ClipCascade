@@ -2758,6 +2758,11 @@ let syncTaskEntry = null;
         }
       } finally {
         releaseResender?.();
+        if (failed) {
+          // Stop taking shares before reporting the held ones, so none is
+          // taken into this ended run after the report.
+          cleanupClipboardListeners();
+        }
         try {
           await reportUnsentShares?.();
         } catch (shareError) {
@@ -2769,7 +2774,6 @@ let syncTaskEntry = null;
           } catch (cleanupError) {
             warnServiceLifecycle('transport cleanup after failure failed', cleanupError);
           }
-          cleanupClipboardListeners();
         }
       }
     },

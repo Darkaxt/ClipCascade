@@ -117,6 +117,36 @@ class P2PManagerSessionTests(unittest.TestCase):
         self.assertIn('Clipboard transfer exceeds the size limit', details)
         self.assertIn('Incomplete clipboard transfer expired', details)
 
+    def test_fragment_deadline_runs_from_the_last_fragment(self):
+        manager = self.make_manager()
+        handles = []
+        def call_later(delay, callback):
+            handles.append(Mock())
+            return handles[-1]
+        def receive(index):
+            manager._receive(json.dumps({'type': 'text', 'payload': 'abc', 'metadata': {
+                'id': 'slow', 'isFragmented': True, 'index': index,
+                'totalFragments': 3, 'combinedRawPayloadSizeInBytes': 9,
+            }}))
+        with patch.object(manager.loop, 'call_later', side_effect=call_later):
+            receive(0)
+            receive(1)
+            self.assertEqual(len(handles), 2)
+            handles[0].cancel.assert_called_once()
+            receive(2)
+        handles[1].cancel.assert_called()
+        manager.clipboard_manager.base64_to_clipboard.assert_called_once_with(base64_string='abcabcabc', type_='text')
+
+    def test_unusable_fragment_ids_are_reported_once(self):
+        manager = self.make_manager()
+        for _ in range(3):
+            manager._receive(json.dumps({'type': 'text', 'payload': 'abc', 'metadata': {
+                'id': 7, 'isFragmented': True, 'index': 0,
+                'totalFragments': 2, 'combinedRawPayloadSizeInBytes': 3,
+            }}))
+        details = [row.detail for row in manager.activity_log.snapshot()]
+        self.assertEqual(details.count('Invalid clipboard fragment refused'), 1)
+
     def test_fragment_budget_follows_the_configured_limit(self):
         from p2p.p2p_manager import P2P_RECEIVE_HARD_CAP_BYTES
         manager = self.make_manager()

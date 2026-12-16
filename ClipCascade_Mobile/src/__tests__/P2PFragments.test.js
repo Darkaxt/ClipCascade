@@ -100,6 +100,19 @@ describe('fragment assembler', () => {
     ).toBe('pending');
   });
 
+  test('the deadline runs from the last fragment', () => {
+    let time = 0;
+    const assembler = make({ ttlMs: 1000, now: () => time });
+    assembler.add({ id: 'x', totalFragments: 3, index: 0 }, 'a');
+    time = 900;
+    assembler.add({ id: 'x', totalFragments: 3, index: 1 }, 'b');
+    time = 1800;
+    expect(assembler.expire()).toBe(false);
+    expect(assembler.add({ id: 'x', totalFragments: 3, index: 2 }, 'c')).toEqual(
+      expect.objectContaining({ status: 'complete' }),
+    );
+  });
+
   test('an expired transfer is reported when the next fragment arrives', () => {
     let time = 0;
     const assembler = make({ ttlMs: 1000, now: () => time });

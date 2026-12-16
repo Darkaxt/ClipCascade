@@ -903,7 +903,7 @@ class P2PManager(WSInterface):
 
     def _refuse_transfer(self, transfer_id, payload_type, detail):
         # One log line and one Activity row per refused transfer and reason.
-        if transfer_id is not None and (transfer_id, detail) == self._refused_transfer:
+        if (transfer_id, detail) == self._refused_transfer:
             return
         self._refused_transfer = (transfer_id, detail)
         logging.warning(f'P2P transfer refused: {detail}')
@@ -937,7 +937,6 @@ class P2PManager(WSInterface):
                 return None
             self.reset_receiving_fragments()
             self._fragment_transfer = transfer
-            self._fragment_expiry = self.loop.call_later(FRAGMENT_EXPIRY_SECONDS, self._expire_fragments)
         if index in self.receiving_fragments:
             return None
         if self._fragment_bytes + size > self._fragment_budget_bytes():
@@ -948,6 +947,10 @@ class P2PManager(WSInterface):
             return None
         self.receiving_fragments[index] = payload
         self._fragment_bytes += size
+        # The deadline runs from the last fragment, so a slow but live transfer completes.
+        if self._fragment_expiry is not None:
+            self._fragment_expiry.cancel()
+        self._fragment_expiry = self.loop.call_later(FRAGMENT_EXPIRY_SECONDS, self._expire_fragments)
         self.receiving_fragment_stats = f'{len(self.receiving_fragments)}/{count}'
         if len(self.receiving_fragments) == count:
             assembled = ''.join(self.receiving_fragments[i] for i in range(count))

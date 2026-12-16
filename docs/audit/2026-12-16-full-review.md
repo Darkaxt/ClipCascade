@@ -101,3 +101,11 @@ Round 1: BLOCK at `6b8545b` (R3 not met).
 | A4 | nit | Poll loop awaited share sends; a notification error failed the run | Fixed: not awaited; reporting never throws |
 | A5 | nit | Shares taken but unsent when the run ended were dropped silently | Fixed: reported (notification and Error row) when the run ends |
 | A6 | nit | Windows sends no applied ACK for received files | Declined: both clients treat a file offer as Available, not applied (Android `applyInboundClipboard` returns false for files too); an ACK means the clipboard was written |
+
+Round 2: AUTHORIZE at `ae9b1a5` (A1-A5 resolved, A6 decline accepted), with new findings:
+
+| ID (issue) | Severity (ruled) | Finding | Status |
+|---|---|---|---|
+| A7 (#35) | should, introduced by 3.2.0.43 | The 60 s expiry of an incomplete P2P transfer counted from the first fragment, so a large transfer still arriving after 60 s was discarded | Fixed on both clients: the deadline runs from the last fragment accepted |
+| A8 | nit | Windows wrote one Error row per fragment whose id is not a string | Fixed: reported once per reason |
+| A9 | nit | On a failed run, a share arriving during transport cleanup was taken into the ended run and neither sent nor reported | Fixed: share listeners are removed before the held shares are reported |
