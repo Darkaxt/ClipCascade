@@ -236,6 +236,13 @@ export default function App() {
     }
   };
 
+  // Without the battery optimization exemption, Samsung Device Care force-
+  // stops sync and it stays dead until the app is opened. Asked when the user
+  // starts sync; Android shows nothing once it is granted.
+  const requestBackgroundExemption = () => {
+    NativeBridgeModule.requestBackgroundExemption?.().catch(() => {});
+  };
+
   const clearFiles = async () => {
     try {
       await setDataInAsyncStorage('filesAvailableToDownload', 'false');
@@ -1010,6 +1017,7 @@ export default function App() {
           await setDataInAsyncStorage('p2pStatusMessage', '');
           setWsPageMessage('🚀 Starting foreground service...');
           await onDisplayNotification();
+          requestBackgroundExemption();
         } else {
           // Give a live runner a moment to release its transport, then stop
           // the native service regardless: a dead runner never answers.
@@ -1068,6 +1076,7 @@ export default function App() {
         await setDataInAsyncStorage('p2pStatusMessage', '');
         setWsIsRunning('true');
         await onDisplayNotification();
+        requestBackgroundExemption();
         await NativeBridgeModule.clearImageCache();
       }
     } catch (error) {

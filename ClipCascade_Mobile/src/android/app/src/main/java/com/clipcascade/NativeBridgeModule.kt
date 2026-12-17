@@ -13,7 +13,11 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
+import android.os.PowerManager
+import android.provider.Settings
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -176,6 +180,33 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
         }
     }
     
+    // Samsung Device Care's auto optimization force-stops background apps
+    // that are not exempt from battery optimization, and a force-stopped app
+    // cannot restart until it is opened again. Ask for the exemption when
+    // the user starts sync; resolves true when it is already granted.
+    @SuppressLint("BatteryLife")
+    @ReactMethod
+    fun requestBackgroundExemption(promise: Promise) {
+        try {
+            val context = reactApplicationContext
+            val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (power.isIgnoringBatteryOptimizations(context.packageName)) {
+                promise.resolve(true)
+                return
+            }
+            currentActivity?.startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + context.packageName)
+                )
+            )
+            promise.resolve(false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to request the battery optimization exemption", e)
+            promise.resolve(false)
+        }
+    }
+
     @ReactMethod
     fun stopWorkManager() {
         PeriodicRecovery.cancel(reactApplicationContext)
