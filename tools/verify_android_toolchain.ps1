@@ -13,8 +13,8 @@ $env:PATH = "$jdk\bin;$env:PATH"
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $gate = Join-Path $env:LOCALAPPDATA 'Tools\llm-coordinator\bin\coordinator-client.exe'
 $tasks = if ($Stage -eq 'Configure') { @('help') } else {
-    @('wrapper', '--gradle-version', '9.9.3', '--distribution-type', 'bin',
-      '--gradle-distribution-sha256-sum', '4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b',
+    @('wrapper', '--gradle-version', '9.9.4', '--distribution-type', 'bin',
+      '--gradle-distribution-sha256-sum', 'b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b',
       ':app:testReleaseUnitTest', ':app:lintRelease', ':app:assembleRelease')
 }
 $gradleArgs = @(
@@ -26,7 +26,7 @@ $gradleArgs = @(
 $ErrorActionPreference = 'Continue'
 & $gate gradle run --project "$repo\ClipCascade_Mobile\src\android" `
     --build-ticket $BuildTicket --build-attempt $BuildAttempt `
-    --owner-task "Verify Android $Stage with Gradle 9.9.3 and JDK 25" -- @gradleArgs `
+    --owner-task "Verify Android $Stage with Gradle 9.9.4 and JDK 25" -- @gradleArgs `
     *> "$evidence\$Stage-$stamp-result.json"
 $result = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
