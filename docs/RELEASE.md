@@ -11,7 +11,7 @@ Android and Windows share one version (`version.json`). Android `versionCode` in
 5. `tools/verify_client_release.ps1 -ArtifactDirectory <dir> -WriteSums -BaselineAndroidApk <previous APK>`. The baseline is the APK of the last release.
 6. After publishing, keep only the new release's local artifacts; they are the next baseline.
 
-To replace a running Windows client, stop it and retry the copy until the exe is no longer locked, then start it.
+To replace a running Windows client, stop it and retry the copy until the exe is no longer locked, then start it. A client that was stopped by force leaves its unpacked `_MEI` folder in `%LOCALAPPDATA%\ClipCascade\runtime`; remove the ones no running client uses.
 
 ## Build tool updates
 
