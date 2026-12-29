@@ -6,12 +6,40 @@ $versions = Get-Content (Join-Path $repo 'version.json') -Raw | ConvertFrom-Json
 $version = $versions.windows
 if ($versions.android -ne $version) { throw 'This client release requires matching Android/Windows versions' }
 $release = "D:\Artifacts\ClipCascade\releases\$version"
-$scratch = "D:\Temp\clipcascade-retry-$version\$Stage"
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$scratch = "D:\Temp\clipcascade-retry-$version\$Stage-$stamp-$PID"
 New-Item -ItemType Directory -Force -Path $scratch, "$release\verification" | Out-Null
 $env:TEMP = $scratch
 $env:TMP = $scratch
 $python = 'C:\Users\darka\AppData\Local\Programs\Python\Python311\python.exe'
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+function Assert-MobileNodeModules {
+    param(
+        [Parameter(Mandatory=$true)][string]$BasePython,
+        [Parameter(Mandatory=$true)][string]$MobileDir
+    )
+    $check = @'
+import json, pathlib, sys
+mobile = pathlib.Path(sys.argv[1])
+lock_path = mobile / "package-lock.json"
+inst_path = mobile / "node_modules" / ".package-lock.json"
+if not inst_path.is_file():
+    sys.exit("node_modules/.package-lock.json is missing; run npm ci --include=dev in ClipCascade_Mobile/src")
+expected = json.loads(lock_path.read_text(encoding="utf-8")).get("packages", {})
+actual = json.loads(inst_path.read_text(encoding="utf-8")).get("packages", {})
+for pkg_path, pkg in expected.items():
+    if not pkg_path:
+        continue
+    if pkg_path not in actual:
+        if pkg.get("optional"):
+            continue
+        sys.exit(f"Missing installed package {pkg_path}@{pkg.get('version')}; run npm ci --include=dev in ClipCascade_Mobile/src")
+    if actual[pkg_path].get("version") != pkg.get("version"):
+        sys.exit(f"Stale package {pkg_path} (installed {actual[pkg_path].get('version')}, lockfile {pkg.get('version')}); run npm ci --include=dev in ClipCascade_Mobile/src")
+'@
+    & $BasePython -B -c $check $MobileDir
+    if ($LASTEXITCODE -ne 0) { throw "Mobile node_modules check failed; run npm ci --include=dev in ClipCascade_Mobile/src" }
+}
 
 function Initialize-DesktopVenv {
     param(
@@ -22,7 +50,7 @@ function Initialize-DesktopVenv {
         [string]$FreezeOutput
     )
     if (Test-Path -LiteralPath $VenvPath) {
-        Remove-Item -LiteralPath $VenvPath -Recurse -Force
+        throw "Venv path already exists: $VenvPath"
     }
     & $BasePython -m venv $VenvPath | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Failed to create venv at $VenvPath (exit $LASTEXITCODE)" }
@@ -43,6 +71,7 @@ function Initialize-DesktopVenv {
 }
 
 if ($Stage -eq 'Verify') {
+    Assert-MobileNodeModules -BasePython $python -MobileDir "$repo\ClipCascade_Mobile\src"
     $venvPython = Initialize-DesktopVenv -BasePython $python -VenvPath "$scratch\venv" -RepoRoot $repo -FreezeOutput "$release\verification\desktop-venv-freeze-$stamp.txt"
     Push-Location "$repo\ClipCascade_Desktop\src"
     try {
@@ -63,6 +92,7 @@ if ($Stage -eq 'Verify') {
     & $venvPython -B "$repo\tools\verify_windows_clipboard.py" --read-only *> "$release\verification\native-acquisition-$stamp.json"
     if ($LASTEXITCODE -ne 0) { throw 'Native read-only clipboard acquisition verification failed' }
 } elseif ($Stage -eq 'Android') {
+    Assert-MobileNodeModules -BasePython $python -MobileDir "$repo\ClipCascade_Mobile\src"
     $env:JAVA_HOME = 'D:\Tools\jdk25-microsoft\jdk-25.0.5.1+2'
     $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
     $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'

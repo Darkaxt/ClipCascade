@@ -30,9 +30,12 @@ def _read_pinned_pillow_version(requirements_path):
 def verify_pillow_version(pyz, requirements_path):
     expected = _read_pinned_pillow_version(requirements_path)
     code = pyz.extract("PIL._version")
-    namespace = {}
-    exec(code, namespace)
-    actual = namespace.get("__version__")
+    versions = [c for c in code.co_consts if isinstance(c, str) and c and c[0].isdigit()]
+    if len(versions) != 1:
+        raise RuntimeError(
+            f"Expected exactly one version constant in PIL._version, found {versions!r}"
+        )
+    actual = versions[0]
     if actual != expected:
         raise RuntimeError(
             f"Packaged Pillow version {actual!r} does not match {requirements_path.name} pin {expected!r}"

@@ -24,10 +24,17 @@ if ((Get-Item $exe).VersionInfo.FileVersion -ne $version) { throw 'PE version mi
 & $python -B "$repo\tools\verify_windows_package.py" $exe
 if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows source mismatch' }
 $apk = Join-Path $ArtifactDirectory $names[0]
-$parts = $version.Split('.')
-$code = [int]$parts[0] * 1000000 + [int]$parts[1] * 10000 + [int]$parts[2] * 100 + [int]$parts[3]
+$gradleText = Get-Content -LiteralPath "$repo\ClipCascade_Mobile\src\android\app\build.gradle" -Raw
+if ($gradleText -notmatch 'versionCode\s+(\d+)') { throw 'Could not read versionCode from build.gradle' }
+$code = [int]$Matches[1]
 $badging = & "$sdk\aapt.exe" dump badging $apk
 if ($LASTEXITCODE -ne 0 -or -not ($badging -match "package: name='com.darkaxt.clipcascade' versionCode='$code' versionName='$version'")) { throw 'APK metadata mismatch' }
+if ($BaselineAndroidApk) {
+    $baselineBadging = & "$sdk\aapt.exe" dump badging $BaselineAndroidApk
+    if ($LASTEXITCODE -ne 0 -or -not (($baselineBadging -join "`n") -match "versionCode='(\d+)'")) { throw 'Could not read baseline APK versionCode' }
+    $baselineCode = [int]$Matches[1]
+    if ($code -le $baselineCode) { throw "APK versionCode $code must be higher than baseline versionCode $baselineCode" }
+}
 if ($badging -contains 'application-debuggable') { throw 'Release APK is debuggable' }
 $signer = & "$sdk\apksigner.bat" verify --print-certs $apk
 if ($LASTEXITCODE -ne 0 -or -not ($signer -match 'SHA-256 digest: fac61745dc0903786fb9ede62a962b399f7348f0bb6f899b8332667591033b9c')) { throw 'APK signer mismatch' }

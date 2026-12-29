@@ -8,7 +8,7 @@ version = "3.2.0.45"
 description = "ClipCascade is a lightweight utility that automatically syncs the clipboard across devices, no key press required."
 authors = [{ name = "Sathvik Rao", email = "sathvik.poladi@gmail.com" }]
 license = { file = "LICENSE" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = [
     "clipboard",
     "sync",
@@ -23,14 +23,13 @@ classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: System :: Monitoring",
 ]
 
 dependencies = [
-    "Pillow>=12.2.0",
+    "Pillow==13.0.0",
     "plyer==2.1.0",
     "pycryptodome==3.20.0",
     "pystray==0.19.5",
@@ -39,6 +38,9 @@ dependencies = [
     "xxhash==3.5.0",
     "beautifulsoup4==4.12.3",
     "aiortc==1.10.0",
+    # Newer pyOpenSSL/cryptography versions time out in aiortc 1.10.0 DTLS handshake
+    "pyOpenSSL==26.4.0",
+    "cryptography==50.0.2",
     # Platform-specific dependencies
     "pyfiglet==1.0.2; sys_platform == 'linux'",
     "pyperclip==1.8.2; sys_platform == 'win32' or sys_platform == 'darwin'",

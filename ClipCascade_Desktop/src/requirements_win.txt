@@ -9,3 +9,6 @@ websocket_client==1.8.0
 xxhash==3.5.0
 beautifulsoup4==4.12.3
 aiortc==1.10.0
+# Newer pyOpenSSL/cryptography versions time out in aiortc 1.10.0 DTLS handshake
+pyOpenSSL==26.4.0
+cryptography==50.0.2

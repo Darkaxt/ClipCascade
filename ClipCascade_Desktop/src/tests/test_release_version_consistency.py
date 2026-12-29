@@ -20,11 +20,6 @@ def _match(pattern, text, label):
     return match.group(1)
 
 
-def _android_version_code(version):
-    major, minor, patch, revision = (int(part) for part in version.split("."))
-    return major * 1_000_000 + minor * 10_000 + patch * 100 + revision
-
-
 class ReleaseVersionConsistencyTests(unittest.TestCase):
     def test_android_navigation_bar_style_is_api_qualified(self):
         resource_root = "ClipCascade_Mobile/src/android/app/src/main/res/"
@@ -90,10 +85,9 @@ class ReleaseVersionConsistencyTests(unittest.TestCase):
             android_version,
             _match(r'versionName\s+"([^"]+)"', gradle, "Android versionName"),
         )
-        self.assertEqual(
-            _android_version_code(android_version),
-            int(_match(r"versionCode\s+(\d+)", gradle, "Android versionCode")),
-        )
+        version_code = int(_match(r"versionCode\s+(\d+)", gradle, "Android versionCode"))
+        self.assertGreaterEqual(version_code, 3020045)
+        self.assertLessEqual(version_code, 2100000000)
 
         pyproject = tomllib.loads(_read_text("ClipCascade_Desktop/src/pyproject.toml"))
         self.assertEqual(release_version, pyproject["project"]["version"])
