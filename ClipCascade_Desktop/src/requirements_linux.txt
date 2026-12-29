@@ -8,3 +8,6 @@ xxhash==3.5.0
 pyfiglet==1.0.2
 beautifulsoup4==4.12.3
 aiortc==1.10.0
+# Newer pyOpenSSL/cryptography versions time out in aiortc 1.10.0 DTLS handshake
+pyOpenSSL==26.4.0
+cryptography==50.0.2
