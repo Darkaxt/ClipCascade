@@ -52,7 +52,7 @@
     "typescript": "5.0.4"
   },
   "overrides": {
-    "fast-xml-parser": "5.7.0"
+    "fast-xml-parser": "5.12.2"
   },
   "engines": {
     "node": ">=18"
