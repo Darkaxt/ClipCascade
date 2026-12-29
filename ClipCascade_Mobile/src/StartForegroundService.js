@@ -77,11 +77,9 @@ import {
 import { attachClientHealth, reportClipboardDetected } from './ClientHealth';
 import { getInstalledAppVersion } from './AppVersion';
 import { registerClipboardResender, notifyClipboardResendState } from './ClipboardResend';
+import { createPendingShareQueue } from './PendingShareQueue';
 
 const STOMP_RECOVERY_CHECK_INTERVAL_MS = 60000;
-// A share queued natively while the runner was not ready is sent only if it
-// becomes sendable within this time; otherwise the user is told.
-const PENDING_SHARE_MAX_AGE_MS = 120000;
 const P2P_RECEIVE_HARD_CAP_BYTES = 256 * 1024 * 1024;
 const P2P_INCOMPLETE_TRANSFER_TTL_MS = 60000;
 const foregroundServiceLifecycle = createForegroundServiceLifecycle();
@@ -138,8 +136,8 @@ let syncTaskEntry = null;
       let releaseResender;
       let cleanupTransport = null;
       let failed = false;
-      // Set once the share queue exists; reports shares taken but not sent.
-      let reportUnsentShares = null;
+      // Holds the shares taken from the native queue until they can be sent.
+      let shareQueue = null;
       try {
         logServiceLifecycle('foreground callback started', {
           launchReason: taskData?.launchReason,
@@ -537,12 +535,6 @@ let syncTaskEntry = null;
         // Shared content (Share sheet / Process Text). The native side queues
         // each share and emits a payload-free SHARED_PENDING; the runner takes
         // the queue below.
-        const SHARE_TYPES = {
-          SHARED_TEXT: { key: 'text', type: 'text' },
-          SHARED_IMAGE: { key: 'image', type: 'image' },
-          SHARED_FILES: { key: 'files', type: 'files' },
-        };
-
         const handleSharedContent = async (type_, clipContent) => {
           try {
             if (!clipContent) {
@@ -571,11 +563,6 @@ let syncTaskEntry = null;
           }
         };
 
-        // Queued shares wait here until the transport can send them.
-        let heldShares = [];
-        let sharesReady = false;
-        let shareTakeChain = Promise.resolve();
-        let shareProcessing = null;
         const showShareNotSentNotification = async () => {
           await notifee.displayNotification({
             title: 'Share not sent: ClipCascade was not ready',
@@ -587,7 +574,7 @@ let syncTaskEntry = null;
           });
         };
         // Never throws: a failed notification or row must not fail the run.
-        const reportShareNotSent = async item => {
+        const reportShareNotSent = async type_ => {
           try {
             await showShareNotSentNotification();
           } catch (error) {
@@ -596,7 +583,7 @@ let syncTaskEntry = null;
           try {
             await appendActivityEvent({
               direction: 'outbound',
-              type: SHARE_TYPES[item.event].type,
+              type: type_,
               status: 'Error',
               metadata: {
                 statusDetail: 'Share not sent: ClipCascade was not ready',
@@ -606,68 +593,15 @@ let syncTaskEntry = null;
             warnServiceLifecycle('failed to record unsent share', error);
           }
         };
-        reportUnsentShares = async () => {
-          const unsent = heldShares;
-          heldShares = [];
-          for (const item of unsent) {
-            await reportShareNotSent(item);
-          }
-        };
-        const processHeldShares = () => {
-          if (shareProcessing) {
-            return shareProcessing;
-          }
-          if (heldShares.length === 0) {
-            return Promise.resolve();
-          }
-          const processing = (async () => {
-            await Promise.resolve(); // let the assignment below happen first
-            try {
-              while (heldShares.length > 0) {
-                const item = heldShares[0];
-                const age = Date.now() - Number(item.receivedAt);
-                if (!(age <= PENDING_SHARE_MAX_AGE_MS)) {
-                  heldShares.shift();
-                  await reportShareNotSent(item);
-                  continue;
-                }
-                if (!sharesReady || !isResendConnected()) {
-                  return;
-                }
-                heldShares.shift();
-                await handleSharedContent(SHARE_TYPES[item.event].type, item.value);
-              }
-            } finally {
-              if (shareProcessing === processing) {
-                shareProcessing = null;
-              }
-            }
-          })();
-          shareProcessing = processing;
-          return processing;
-        };
-        // Serialised: each take removes what it returns, so a share is
-        // delivered once.
-        const takePendingShares = () => {
-          shareTakeChain = shareTakeChain
-            .then(async () => {
-              const items =
-                (await NativeBridgeModule.takePendingShares?.()) || [];
-              for (const item of Array.isArray(items) ? items : []) {
-                const shareType = SHARE_TYPES[item?.event];
-                if (shareType && item.key === shareType.key && item.value) {
-                  heldShares.push(item);
-                }
-              }
-            })
-            .catch(error => {
-              warnServiceLifecycle('failed to take pending shares', error);
-            })
-            .then(() => processHeldShares());
-          return shareTakeChain;
-        };
+        shareQueue = createPendingShareQueue({
+          takeNative: () => NativeBridgeModule.takePendingShares?.(),
+          isConnected: () => isResendConnected(),
+          deliver: handleSharedContent,
+          reportNotSent: reportShareNotSent,
+          warn: warnServiceLifecycle,
+        });
         DeviceEventEmitter.addListener('SHARED_PENDING', () => {
-          takePendingShares();
+          shareQueue.take();
         });
 
         let clipboardOnChange = null;
@@ -1131,7 +1065,7 @@ let syncTaskEntry = null;
                   }
                 } catch { /* A malformed control frame must not interrupt clipboard sync. */ }
               });
-              processHeldShares();
+              shareQueue.drain();
               stompDisconnectedSince = null;
               lastStompRecoveryAt = 0;
               intentionalStompReconnect = false;
@@ -1512,7 +1446,7 @@ let syncTaskEntry = null;
             isP2PStatusMsgChanged = true;
             await p2pStatusMessageChanged();
             if (liveConnectionsCount > 0) {
-              processHeldShares();
+              shareQueue.drain();
             }
           };
 
@@ -2463,8 +2397,7 @@ let syncTaskEntry = null;
         await startAutomaticClipboardCapture();
         // Listeners are attached and sendClipBoard exists: take the shares
         // queued natively before this run was ready.
-        sharesReady = true;
-        takePendingShares();
+        shareQueue.start();
 
         // terminate service when wsIsRunning is false
         const stopServices = async options => {
@@ -2665,10 +2598,10 @@ let syncTaskEntry = null;
               }
             }
 
-            if (heldShares.length > 0) {
+            if (shareQueue.hasHeld()) {
               // Not awaited: a long share send must not hold the loop's Stop
               // check and watchdog reply.
-              processHeldShares().catch(error =>
+              shareQueue.drain().catch(error =>
                 warnServiceLifecycle('held share processing failed', error),
               );
             }
@@ -2764,7 +2697,7 @@ let syncTaskEntry = null;
           cleanupClipboardListeners();
         }
         try {
-          await reportUnsentShares?.();
+          await shareQueue?.reportUnsent();
         } catch (shareError) {
           warnServiceLifecycle('failed to report unsent shares', shareError);
         }
