@@ -12,11 +12,42 @@ $env:TEMP = $scratch
 $env:TMP = $scratch
 $python = 'C:\Users\darka\AppData\Local\Programs\Python\Python311\python.exe'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+function Initialize-DesktopVenv {
+    param(
+        [Parameter(Mandatory=$true)][string]$BasePython,
+        [Parameter(Mandatory=$true)][string]$VenvPath,
+        [Parameter(Mandatory=$true)][string]$RepoRoot,
+        [switch]$IncludeBuildTools,
+        [string]$FreezeOutput
+    )
+    if (Test-Path -LiteralPath $VenvPath) {
+        Remove-Item -LiteralPath $VenvPath -Recurse -Force
+    }
+    & $BasePython -m venv $VenvPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create venv at $VenvPath (exit $LASTEXITCODE)" }
+    $venvPython = Join-Path $VenvPath 'Scripts\python.exe'
+    $req = Join-Path $RepoRoot 'ClipCascade_Desktop\src\requirements_win.txt'
+    $constraints = Join-Path $RepoRoot 'ClipCascade_Desktop\src\constraints_win.txt'
+    & $venvPython -m pip install --disable-pip-version-check -r $req -c $constraints | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "pip install requirements_win.txt failed (exit $LASTEXITCODE)" }
+    if ($IncludeBuildTools) {
+        & $venvPython -m pip install --disable-pip-version-check -c $constraints 'pyinstaller==6.21.0' 'pyinstaller-hooks-contrib==2026.6' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "pip install PyInstaller build tools failed (exit $LASTEXITCODE)" }
+    }
+    if ($FreezeOutput) {
+        & $venvPython -m pip freeze --disable-pip-version-check | Set-Content -LiteralPath $FreezeOutput -Encoding UTF8
+        if ($LASTEXITCODE -ne 0) { throw "pip freeze failed (exit $LASTEXITCODE)" }
+    }
+    return $venvPython
+}
+
 if ($Stage -eq 'Verify') {
+    $venvPython = Initialize-DesktopVenv -BasePython $python -VenvPath "$scratch\venv" -RepoRoot $repo -FreezeOutput "$release\verification\desktop-venv-freeze-$stamp.txt"
     Push-Location "$repo\ClipCascade_Desktop\src"
     try {
         $ErrorActionPreference = 'Continue'
-        & $python -B -m unittest discover -s tests *> "$release\verification\desktop-tests-$stamp.log"
+        & $venvPython -B -m unittest discover -s tests *> "$release\verification\desktop-tests-$stamp.log"
         $result = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'
         if ($result -ne 0) { throw 'Desktop verification failed; inspect saved test log' }
@@ -29,7 +60,7 @@ if ($Stage -eq 'Verify') {
         $ErrorActionPreference = 'Stop'
         if ($result -ne 0) { throw 'Mobile verification failed; inspect saved test log' }
     } finally { Pop-Location }
-    & $python -B "$repo\tools\verify_windows_clipboard.py" --read-only *> "$release\verification\native-acquisition-$stamp.json"
+    & $venvPython -B "$repo\tools\verify_windows_clipboard.py" --read-only *> "$release\verification\native-acquisition-$stamp.json"
     if ($LASTEXITCODE -ne 0) { throw 'Native read-only clipboard acquisition verification failed' }
 } elseif ($Stage -eq 'Android') {
     $env:JAVA_HOME = 'D:\Tools\jdk25-microsoft\jdk-25.0.5.1+2'
@@ -46,17 +77,18 @@ if ($Stage -eq 'Verify') {
     if ($result -ne 0) { throw "Gradle gate failed: $result" }
     Copy-Item -LiteralPath "$repo\ClipCascade_Mobile\src\android\app\build\outputs\apk\release\app-release.apk" -Destination "$release\ClipCascade-Android-$version.apk"
 } else {
+    $venvPython = Initialize-DesktopVenv -BasePython $python -VenvPath "$scratch\venv" -RepoRoot $repo -IncludeBuildTools -FreezeOutput "$release\verification\windows-venv-freeze-$stamp.txt"
     $env:PYINSTALLER_CONFIG_DIR = "$scratch\pyinstaller-cache"
     Push-Location "$repo\ClipCascade_Desktop\src"
     try {
         $ErrorActionPreference = 'Continue'
-        & $python -B -m PyInstaller --noconfirm --workpath "$scratch\work" --distpath $release ClipCascade_win.spec *> "$release\verification\windows-build-$stamp.log"
+        & $venvPython -B -m PyInstaller --noconfirm --workpath "$scratch\work" --distpath $release ClipCascade_win.spec *> "$release\verification\windows-build-$stamp.log"
         $result = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'
         if ($result -ne 0) { throw 'PyInstaller failed; inspect saved build log' }
     } finally { Pop-Location }
     Move-Item -LiteralPath "$release\ClipCascade.exe" -Destination "$release\ClipCascade-Windows-$version.exe" -Force
-    & $python -B "$repo\tools\verify_windows_package.py" "$release\ClipCascade-Windows-$version.exe"
+    & $venvPython -B "$repo\tools\verify_windows_package.py" "$release\ClipCascade-Windows-$version.exe"
     if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows source verification failed' }
 }
 Write-Output "Completed $Stage for client release $version; artifacts: $release; task scratch: $scratch"

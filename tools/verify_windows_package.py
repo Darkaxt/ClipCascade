@@ -19,6 +19,27 @@ def normalize(code):
     return code.replace(co_filename="verified-source", co_consts=constants)
 
 
+def _read_pinned_pillow_version(requirements_path):
+    for raw_line in requirements_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if line.lower().startswith("pillow=="):
+            return line.split("==", 1)[1].strip()
+    raise RuntimeError(f"Pillow pin not found in {requirements_path}")
+
+
+def verify_pillow_version(pyz, requirements_path):
+    expected = _read_pinned_pillow_version(requirements_path)
+    code = pyz.extract("PIL._version")
+    namespace = {}
+    exec(code, namespace)
+    actual = namespace.get("__version__")
+    if actual != expected:
+        raise RuntimeError(
+            f"Packaged Pillow version {actual!r} does not match {requirements_path.name} pin {expected!r}"
+        )
+    return actual
+
+
 def main():
     executable = Path(sys.argv[1]).resolve()
     src = Path(__file__).resolve().parents[1] / "ClipCascade_Desktop" / "src"
@@ -49,9 +70,11 @@ def main():
     runtime_dirs = [opt for opt in archive.options if opt.startswith("pyi-runtime-tmpdir ")]
     if runtime_dirs != [EXPECTED_RUNTIME_OPTION]:
         raise RuntimeError(f"Onefile runtime must stay out of %TEMP%: {runtime_dirs}")
+    pillow_version = verify_pillow_version(pyz, src / "requirements_win.txt")
     print(json.dumps({
         "ok": True, "file": str(executable), "bytes": executable.stat().st_size,
         "sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+        "pillow_version": pillow_version,
         "source_matched_modules": modules,
         "control_assets_verified": len(controls),
         "runtime_tmpdir": EXPECTED_RUNTIME_OPTION.split(" ", 1)[1],
